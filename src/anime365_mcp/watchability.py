@@ -1,0 +1,923 @@
+# This Source Code Form is subject to the terms of the King Public
+# License No Claude, v. 1.0 (KPLNC-1.0), including Exhibit B (No Claude
+# Exclusion and Reservation of Rights), and is "Incompatible With
+# Secondary Licenses" as defined therein. If a copy of KPLNC-1.0 was not
+# distributed with this file, You can obtain one at
+# https://github.com/gridness/kplnc/blob/main/LICENSE.
+
+"""Cross-platform watchability matrix, release radar, franchise audit, and playback."""
+
+from __future__ import annotations
+
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from rapidfuzz import fuzz
+
+from anime365_mcp.anilist_client import AniListClient
+from anime365_mcp.anime365_client import Anime365Client, Translation, parse_main_episode_int
+from anime365_mcp.config import Settings
+from anime365_mcp.db import Store
+from anime365_mcp.resolver import IdResolver
+from anime365_mcp.subtitles import SubtitleEngine
+
+CACHE_TTL_AIRING = 15 * 60
+CACHE_TTL_FINISHED_BD = 7 * 86400
+CACHE_TTL_FINISHED_TV = 24 * 3600
+
+
+def _author_matches(tr: Translation, pattern: str | None) -> bool:
+    if not pattern:
+        return True
+    pat = pattern.strip().lower()
+    if not pat:
+        return True
+    hay_parts = [tr.authors_summary or "", *(tr.authors_list or [])]
+    hay = " ".join(hay_parts).lower()
+    if pat in hay:
+        return True
+    return any(fuzz.partial_ratio(pat, p.lower()) >= 82 for p in hay_parts if p)
+
+
+def _parse_iso_ts(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return int(dt.timestamp())
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                dt = datetime.strptime(s, fmt).replace(tzinfo=UTC)
+                return int(dt.timestamp())
+            except ValueError:
+                continue
+        return None
+
+
+class WatchabilityEngine:
+    """Intelligence layer combining AniList metadata/lists with Anime365 releases."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        a365: Anime365Client,
+        anilist: AniListClient,
+        resolver: IdResolver,
+        subtitles: SubtitleEngine,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.a365 = a365
+        self.anilist = anilist
+        self.resolver = resolver
+        self.subtitles = subtitles
+
+    async def get_series_release_matrix(
+        self, series_id: int, *, force_refresh: bool = False
+    ) -> dict[str, Any]:
+        """Return cached per-episode release summary for one Anime365 series."""
+        if not force_refresh:
+            cached = await self.store.get_translation_cache(
+                series_id, max_age_seconds=CACHE_TTL_FINISHED_BD
+            )
+            if cached:
+                ttl = (
+                    CACHE_TTL_AIRING
+                    if cached.get("is_airing")
+                    else (CACHE_TTL_FINISHED_BD if cached.get("has_bd") else CACHE_TTL_FINISHED_TV)
+                )
+                if int(time.time()) - int(cached.get("checked_at", 0)) <= ttl:
+                    return cached
+
+        series = await self.a365.get_series_by_id(series_id)
+        main_eps: list[tuple[int, int]] = []
+        for ep in series.episodes or []:
+            ep_num = parse_main_episode_int(ep)
+            if ep_num is not None:
+                main_eps.append((ep_num, int(ep.id)))
+        main_eps.sort(key=lambda item: item[0])
+
+        ep_id_to_num = {eid: num for num, eid in main_eps}
+        translations = await self.a365.get_translations_for_episodes([eid for _, eid in main_eps])
+
+        per_episode: dict[int, list[dict[str, Any]]] = {num: [] for num, _ in main_eps}
+        type_ep_sets: dict[str, set[int]] = {}
+        bd_eps: set[int] = set()
+        studio_ep_sets: dict[str, set[int]] = {}
+
+        for tr in translations:
+            if tr.is_active == 0 or tr.episode_id is None:
+                continue
+            ep_num = ep_id_to_num.get(int(tr.episode_id))
+            if ep_num is None:
+                continue
+            t_type = str(tr.type or "unknown")
+            type_ep_sets.setdefault(t_type, set()).add(ep_num)
+            if tr.quality_type == "bd":
+                bd_eps.add(ep_num)
+            authors = tr.authors_summary or ""
+            if authors:
+                studio_ep_sets.setdefault(f"{t_type}:{authors}", set()).add(ep_num)
+            per_episode[ep_num].append(
+                {
+                    "id": int(tr.id),
+                    "type": t_type,
+                    "quality_type": tr.quality_type,
+                    "height": tr.height,
+                    "authors": authors,
+                    "authors_list": tr.authors_list or [],
+                    "added_at": tr.added_date_time,
+                    "url": tr.url,
+                }
+            )
+
+        top_studios = sorted(
+            [
+                {
+                    "type": key.split(":", 1)[0],
+                    "authors": key.split(":", 1)[1],
+                    "episodes_covered": len(ep_set),
+                }
+                for key, ep_set in studio_ep_sets.items()
+            ],
+            key=lambda x: x["episodes_covered"],
+            reverse=True,
+        )[:20]
+
+        payload = {
+            "series_id": series_id,
+            "is_airing": bool(series.is_airing),
+            "total_main_episodes": len(main_eps),
+            "episode_numbers": [num for num, _ in main_eps],
+            "has_bd": len(bd_eps) > 0,
+            "bd_episodes_count": len(bd_eps),
+            "coverage_by_type": {k: len(v) for k, v in sorted(type_ep_sets.items())},
+            "top_studios": top_studios,
+            "per_episode": {str(k): v for k, v in per_episode.items()},
+            "checked_at": int(time.time()),
+        }
+        await self.store.set_translation_cache(series_id, payload, is_airing=bool(series.is_airing))
+        return payload
+
+    async def get_episode_releases(
+        self,
+        *,
+        series_id: int,
+        mal_id: int | None,
+        episode_number: int,
+        translation_type: str | None = None,
+        quality_type: str | None = None,
+        author_pattern: str | None = None,
+        include_aniskip: bool = True,
+    ) -> dict[str, Any]:
+        """Grouped translation breakdown for one episode + public sub links + AniSkip."""
+        series = await self.a365.get_series_by_id(series_id)
+        ep = next(
+            (e for e in (series.episodes or []) if parse_main_episode_int(e) == episode_number),
+            None,
+        )
+        if ep is None:
+            avail = sorted(
+                num
+                for e in (series.episodes or [])
+                if (num := parse_main_episode_int(e)) is not None
+            )
+            raise ValueError(
+                f"Episode {episode_number} not found on series {series_id}. "
+                f"Available main episodes: {avail[:30]}"
+            )
+
+        translations = await self.a365.get_translations_for_episodes([int(ep.id)])
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        matched_count = 0
+
+        for tr in translations:
+            if tr.is_active == 0:
+                continue
+            if translation_type and tr.type != translation_type:
+                continue
+            if quality_type and tr.quality_type != quality_type:
+                continue
+            if author_pattern and not _author_matches(tr, author_pattern):
+                continue
+
+            t_type = str(tr.type or "unknown")
+            is_softsub = t_type.startswith("sub")
+            item = {
+                "translation_id": int(tr.id),
+                "type": t_type,
+                "quality_type": tr.quality_type,
+                "height": tr.height,
+                "width": tr.width,
+                "authors": tr.authors_summary,
+                "authors_list": tr.authors_list or [],
+                "added_date_time": tr.added_date_time,
+                "watch_url": tr.url,
+                "public_ass_url": (
+                    self.a365.public_subtitle_url(int(tr.id), "ass") if is_softsub else None
+                ),
+                "public_vtt_url": (
+                    self.a365.public_subtitle_url(int(tr.id), "vtt") if is_softsub else None
+                ),
+            }
+            grouped.setdefault(t_type, []).append(item)
+            matched_count += 1
+
+        # Sort each group: BD first, then highest resolution.
+        for items in grouped.values():
+            items.sort(
+                key=lambda x: (
+                    1 if x["quality_type"] == "bd" else 0,
+                    int(x["height"] or 0),
+                ),
+                reverse=True,
+            )
+
+        aniskip = (
+            await self.subtitles.get_aniskip_times(mal_id, episode_number)
+            if (include_aniskip and mal_id)
+            else []
+        )
+
+        return {
+            "series_id": series_id,
+            "mal_id": mal_id,
+            "episode_id": int(ep.id),
+            "episode_number": episode_number,
+            "episode_title": ep.episode_title,
+            "total_translations": matched_count,
+            "types_available": sorted(grouped.keys()),
+            "groups": grouped,
+            "aniskip": aniskip,
+        }
+
+    async def find_watchable(
+        self,
+        *,
+        list_status: Literal["PLANNING", "CURRENT", "PAUSED", "ALL"] = "PLANNING",
+        anilist_username: str | None = None,
+        translation_type: str | None = None,
+        author_pattern: str | None = None,
+        quality_type: Literal["bd", "tv", "dvd"] | None = None,
+        min_height: int | None = None,
+        binge_ready: bool = False,
+        genres: list[str] | None = None,
+        tags: list[str] | None = None,
+        media_format: str | None = None,
+        max_episodes: int | None = None,
+        min_score: int | None = None,
+        max_candidates: int = 35,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Cross-join AniList lists with real Anime365 dub/sub/BD readiness."""
+        user_id, user_name = await self.anilist.resolve_user_identity(user_name=anilist_username)
+        al_status = None if list_status == "ALL" else list_status
+        entries = await self.anilist.get_user_lists(
+            user_id=user_id, user_name=user_name, status=al_status
+        )
+
+        # Fallback to global studio pref if caller omitted filter criteria.
+        global_pref = await self.store.get_studio_pref("global")
+        eff_type = translation_type or (
+            global_pref.get("translation_type") if global_pref else None
+        )
+        eff_author = author_pattern or (global_pref.get("author_pattern") if global_pref else None)
+        eff_qual = quality_type or (global_pref.get("quality_type") if global_pref else None)
+        eff_height = min_height or (global_pref.get("min_height") if global_pref else None)
+
+        genres_l = {g.lower() for g in genres} if genres else None
+        tags_l = {t.lower() for t in tags} if tags else None
+
+        filtered: list[dict[str, Any]] = []
+        for entry in entries:
+            media = entry.get("media") or {}
+            if media_format and (media.get("format") or "").upper() != media_format.upper():
+                continue
+            eps = media.get("episodes")
+            if max_episodes is not None and (eps is None or int(eps) > max_episodes):
+                continue
+            avg_score = media.get("averageScore") or 0
+            if min_score is not None and int(avg_score) < min_score:
+                continue
+            if genres_l:
+                m_genres = {g.lower() for g in (media.get("genres") or [])}
+                if not genres_l.issubset(m_genres):
+                    continue
+            if tags_l:
+                m_tags = {
+                    str(t.get("name") or "").lower()
+                    for t in (media.get("tags") or [])
+                    if not t.get("isMediaSpoiler") and int(t.get("rank") or 0) >= 50
+                }
+                if not tags_l.issubset(m_tags):
+                    continue
+            filtered.append(entry)
+
+        # Prioritize AniList priority + averageScore so bounded scan checks top picks first.
+        filtered.sort(
+            key=lambda e: (
+                int(e.get("priority") or 0),
+                int((e.get("media") or {}).get("averageScore") or 0),
+            ),
+            reverse=True,
+        )
+        candidates = filtered[: max(1, min(max_candidates, 80))]
+        resolved_map = await self.resolver.resolve_many_anilist(
+            [(int(e["mediaId"]), (e.get("media") or {}).get("idMal")) for e in candidates]
+        )
+
+        matches: list[dict[str, Any]] = []
+        for entry in candidates:
+            aid = int(entry["mediaId"])
+            media = entry.get("media") or {}
+            res = resolved_map.get(aid)
+            if not res or not res.series_id:
+                continue
+
+            # Per-series studio pref overrides global pref if caller didn't pass explicit filter.
+            series_pref = await self.store.resolve_studio_pref(
+                anilist_id=aid, series_id=res.series_id
+            )
+            use_type = translation_type or (
+                series_pref.get("translation_type") if series_pref else eff_type
+            )
+            use_author = author_pattern or (
+                series_pref.get("author_pattern") if series_pref else eff_author
+            )
+            use_qual = quality_type or (
+                series_pref.get("quality_type") if series_pref else eff_qual
+            )
+            use_height = min_height or (
+                series_pref.get("min_height") if series_pref else eff_height
+            )
+
+            matrix = await self.get_series_release_matrix(res.series_id)
+            per_ep = matrix.get("per_episode") or {}
+            matching_eps: list[int] = []
+            matched_studios: set[str] = set()
+
+            for ep_str, trs in per_ep.items():
+                ep_hit = False
+                for tr in trs:
+                    if use_type and tr["type"] != use_type:
+                        continue
+                    if use_qual and tr["quality_type"] != use_qual:
+                        continue
+                    if use_height and int(tr["height"] or 0) < use_height:
+                        continue
+                    if use_author:
+                        hay = f"{tr['authors']} {' '.join(tr.get('authors_list') or [])}".lower()
+                        if (
+                            use_author.lower() not in hay
+                            and fuzz.partial_ratio(use_author.lower(), hay) < 82
+                        ):
+                            continue
+                    ep_hit = True
+                    if tr["authors"]:
+                        matched_studios.add(tr["authors"])
+                if ep_hit:
+                    matching_eps.append(int(ep_str))
+
+            expected_eps = media.get("episodes") or matrix.get("total_main_episodes") or 0
+            is_binge_ready = (
+                expected_eps > 0
+                and len(matching_eps) >= expected_eps
+                and (media.get("status") == "FINISHED" or not matrix.get("is_airing"))
+            )
+            if not matching_eps:
+                continue
+            if binge_ready and not is_binge_ready:
+                continue
+
+            progress = int(entry.get("progress") or 0)
+            unwatched_ready = [ep for ep in sorted(matching_eps) if ep > progress]
+            matches.append(
+                {
+                    "anilist_id": aid,
+                    "series_id": res.series_id,
+                    "mal_id": res.mal_id,
+                    "title": (media.get("title") or {}).get("romaji"),
+                    "title_en": (media.get("title") or {}).get("english"),
+                    "anilist_status": entry.get("status"),
+                    "media_status": media.get("status"),
+                    "format": media.get("format"),
+                    "average_score": media.get("averageScore"),
+                    "episodes_total": expected_eps,
+                    "my_progress": progress,
+                    "matching_episodes_count": len(matching_eps),
+                    "unwatched_ready_episodes": unwatched_ready[:15],
+                    "binge_ready": is_binge_ready,
+                    "has_bd": matrix.get("has_bd"),
+                    "bd_episodes_count": matrix.get("bd_episodes_count"),
+                    "coverage_by_type": matrix.get("coverage_by_type"),
+                    "matched_studios": sorted(matched_studios)[:8],
+                    "applied_filter": {
+                        "type": use_type,
+                        "author": use_author,
+                        "quality": use_qual,
+                        "min_height": use_height,
+                    },
+                }
+            )
+            if len(matches) >= limit:
+                break
+
+        return {
+            "total_list_entries": len(entries),
+            "after_anilist_filters": len(filtered),
+            "candidates_inspected": len(candidates),
+            "truncated_candidates": len(filtered) > len(candidates),
+            "matches_count": len(matches),
+            "matches": matches,
+        }
+
+    async def release_radar(
+        self,
+        *,
+        anilist_username: str | None = None,
+        check_bd_upgrades: bool = True,
+        recent_feed_limit: int = 120,
+    ) -> dict[str, Any]:
+        """3-stage ongoing pipeline + studio delay ETAs + BD upgrade alerts + recent drops."""
+        user_id, user_name = await self.anilist.resolve_user_identity(user_name=anilist_username)
+        all_entries = await self.anilist.get_user_lists(user_id=user_id, user_name=user_name)
+        current_entries = [e for e in all_entries if e.get("status") in {"CURRENT", "REPEATING"}]
+        planning_paused = [e for e in all_entries if e.get("status") in {"PLANNING", "PAUSED"}]
+
+        # Resolve CURRENT + recent feed targets.
+        res_current = await self.resolver.resolve_many_anilist(
+            [(int(e["mediaId"]), (e.get("media") or {}).get("idMal")) for e in current_entries]
+        )
+
+        # Fetch past airing timestamps for airing shows to compute broadcast-to-release lag.
+        airing_al_ids = [
+            int(e["mediaId"])
+            for e in current_entries
+            if (e.get("media") or {}).get("status") == "RELEASING"
+        ]
+        schedules_by_media: dict[int, dict[int, int]] = {}
+        if airing_al_ids:
+            scheds = await self.anilist.get_airing_schedules(
+                media_ids=airing_al_ids[:50], not_yet_aired=False
+            )
+            for s in scheds:
+                schedules_by_media.setdefault(int(s["mediaId"]), {})[int(s["episode"])] = int(
+                    s["airingAt"]
+                )
+
+        ongoing_pipeline: list[dict[str, Any]] = []
+        now = int(time.time())
+
+        for entry in current_entries:
+            aid = int(entry["mediaId"])
+            media = entry.get("media") or {}
+            res = res_current.get(aid)
+            progress = int(entry.get("progress") or 0)
+            next_airing = media.get("nextAiringEpisode")
+            jp_aired_ep = (
+                int(next_airing["episode"]) - 1
+                if next_airing and next_airing.get("episode")
+                else media.get("episodes")
+            )
+
+            item: dict[str, Any] = {
+                "anilist_id": aid,
+                "series_id": res.series_id if res else None,
+                "title": (media.get("title") or {}).get("romaji"),
+                "media_status": media.get("status"),
+                "my_progress": progress,
+                "jp_aired_episode": jp_aired_ep,
+                "next_jp_airing_in_hours": (
+                    round(int(next_airing["timeUntilAiring"]) / 3600.0, 1)
+                    if next_airing and next_airing.get("timeUntilAiring") is not None
+                    else None
+                ),
+            }
+
+            if res and res.series_id:
+                pref = await self.store.resolve_studio_pref(anilist_id=aid, series_id=res.series_id)
+                matrix = await self.get_series_release_matrix(res.series_id)
+                per_ep = matrix.get("per_episode") or {}
+
+                raw_or_en_max = 0
+                pref_max = 0
+                lag_hours: list[float] = []
+                media_sched = schedules_by_media.get(aid) or {}
+
+                for ep_str, trs in per_ep.items():
+                    ep_num = int(ep_str)
+                    if any(t["type"] in {"raw", "subEn", "subJa"} for t in trs):
+                        raw_or_en_max = max(raw_or_en_max, ep_num)
+                    for t in trs:
+                        matches_pref = True
+                        if pref:
+                            if (
+                                pref.get("translation_type")
+                                and t["type"] != pref["translation_type"]
+                            ):
+                                matches_pref = False
+                            if (
+                                pref.get("quality_type")
+                                and t["quality_type"] != pref["quality_type"]
+                            ):
+                                matches_pref = False
+                            if pref.get("author_pattern"):
+                                pat = pref["author_pattern"].lower()
+                                authors_str = " ".join(t.get("authors_list") or [])
+                                hay = f"{t['authors']} {authors_str}".lower()
+                                if pat not in hay and fuzz.partial_ratio(pat, hay) < 82:
+                                    matches_pref = False
+                        else:
+                            # Default preferred signal: any ru sub/dub or subEn.
+                            matches_pref = t["type"] in {"subRu", "voiceRu", "subEn"}
+
+                        if matches_pref:
+                            pref_max = max(pref_max, ep_num)
+                            air_ts = media_sched.get(ep_num)
+                            add_ts = _parse_iso_ts(t.get("added_at"))
+                            if air_ts and add_ts and add_ts >= air_ts:
+                                lag_hours.append((add_ts - air_ts) / 3600.0)
+
+                unwatched_in_pref = max(0, pref_max - progress)
+                median_lag = round(statistics.median(lag_hours), 1) if lag_hours else None
+                item.update(
+                    {
+                        "stage_raw_or_en_episode": raw_or_en_max,
+                        "stage_preferred_episode": pref_max,
+                        "unwatched_ready_count": unwatched_in_pref,
+                        "studio_pref": pref,
+                        "median_studio_lag_hours": median_lag,
+                        "has_bd": matrix.get("has_bd"),
+                    }
+                )
+                # Compute ETA if JP aired ahead of preferred studio.
+                if jp_aired_ep and pref_max < jp_aired_ep and median_lag is not None:
+                    next_ep_air = media_sched.get(pref_max + 1)
+                    if next_ep_air:
+                        eta_h = round((next_ep_air + median_lag * 3600 - now) / 3600.0, 1)
+                        item["estimated_next_drop_in_hours"] = eta_h
+
+            ongoing_pipeline.append(item)
+
+        # Scan recent Anime365 feed for hits matching ANY series on user's list.
+        all_resolved = await self.resolver.resolve_many_anilist(
+            [(int(e["mediaId"]), (e.get("media") or {}).get("idMal")) for e in all_entries]
+        )
+        series_to_entry: dict[int, dict[str, Any]] = {}
+        for entry in all_entries:
+            res = all_resolved.get(int(entry["mediaId"]))
+            if res and res.series_id:
+                series_to_entry[res.series_id] = entry
+
+        recent_hits: list[dict[str, Any]] = []
+        recent_trs = await self.a365.get_translations(
+            feed="recent", is_active=1, limit=min(max(recent_feed_limit, 20), 200)
+        )
+        for tr in recent_trs:
+            if not tr.series_id or tr.series_id not in series_to_entry:
+                continue
+            entry = series_to_entry[tr.series_id]
+            media = entry.get("media") or {}
+            ep_obj = tr.episode
+            ep_int = parse_main_episode_int(ep_obj) if ep_obj else None
+            progress = int(entry.get("progress") or 0)
+            if ep_int is not None and ep_int <= progress and tr.quality_type != "bd":
+                continue
+            recent_hits.append(
+                {
+                    "translation_id": int(tr.id),
+                    "series_id": int(tr.series_id),
+                    "anilist_id": int(entry["mediaId"]),
+                    "title": (media.get("title") or {}).get("romaji"),
+                    "my_list_status": entry.get("status"),
+                    "my_progress": progress,
+                    "episode_int": ep_int,
+                    "type": tr.type,
+                    "quality_type": tr.quality_type,
+                    "height": tr.height,
+                    "authors": tr.authors_summary,
+                    "added_date_time": tr.added_date_time,
+                    "watch_url": tr.url,
+                }
+            )
+
+        # Check Blu-ray availability on up to 20 FINISHED PLANNING/PAUSED titles.
+        bd_ready: list[dict[str, Any]] = []
+        if check_bd_upgrades:
+            finished_pp = [
+                e for e in planning_paused if (e.get("media") or {}).get("status") == "FINISHED"
+            ][:20]
+            for entry in finished_pp:
+                aid = int(entry["mediaId"])
+                res = all_resolved.get(aid)
+                if not res or not res.series_id:
+                    continue
+                matrix = await self.get_series_release_matrix(res.series_id)
+                if matrix.get("has_bd"):
+                    media = entry.get("media") or {}
+                    total_eps = media.get("episodes") or matrix.get("total_main_episodes") or 0
+                    bd_ready.append(
+                        {
+                            "anilist_id": aid,
+                            "series_id": res.series_id,
+                            "title": (media.get("title") or {}).get("romaji"),
+                            "list_status": entry.get("status"),
+                            "bd_episodes": matrix.get("bd_episodes_count"),
+                            "total_episodes": total_eps,
+                            "full_bd": total_eps > 0
+                            and int(matrix.get("bd_episodes_count") or 0) >= total_eps,
+                        }
+                    )
+
+        ongoing_pipeline.sort(
+            key=lambda x: (int(x.get("unwatched_ready_count") or 0), x.get("title") or ""),
+            reverse=True,
+        )
+        return {
+            "ongoing_pipeline": ongoing_pipeline,
+            "recent_matching_drops": recent_hits[:40],
+            "bd_ready_in_backlog": bd_ready,
+        }
+
+    async def audit_franchise(
+        self,
+        *,
+        anilist_username: str | None = None,
+        min_score: int = 70,
+        relation_types: list[str] | None = None,
+        check_availability: bool = True,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        """Find released sequels/movies/OVAs of shows you liked that aren't in your list yet."""
+        user_id, user_name = await self.anilist.resolve_user_identity(user_name=anilist_username)
+        all_entries = await self.anilist.get_user_lists(user_id=user_id, user_name=user_name)
+        known_al_ids = {int(e["mediaId"]) for e in all_entries}
+        wanted_rels = {
+            r.upper() for r in (relation_types or ["SEQUEL", "SIDE_STORY", "PREQUEL", "SPIN_OFF"])
+        }
+
+        missing: dict[int, dict[str, Any]] = {}
+        for entry in all_entries:
+            if entry.get("status") not in {"COMPLETED", "CURRENT", "REPEATING"}:
+                continue
+            my_score = int(round(float(entry.get("score") or 0)))
+            if min_score > 0 and my_score > 0 and my_score < min_score:
+                continue
+            media = entry.get("media") or {}
+            src_title = (media.get("title") or {}).get("romaji")
+            edges = ((media.get("relations") or {}).get("edges")) or []
+            for edge in edges:
+                rel_type = str(edge.get("relationType") or "").upper()
+                node = edge.get("node") or {}
+                if node.get("type") != "ANIME":
+                    continue
+                if rel_type not in wanted_rels:
+                    continue
+                node_id = int(node["id"])
+                if node_id in known_al_ids:
+                    continue
+                if node.get("status") not in {"FINISHED", "RELEASING"}:
+                    continue
+                if node_id not in missing:
+                    missing[node_id] = {
+                        "anilist_id": node_id,
+                        "mal_id": node.get("idMal"),
+                        "title": (node.get("title") or {}).get("romaji"),
+                        "title_en": (node.get("title") or {}).get("english"),
+                        "format": node.get("format"),
+                        "status": node.get("status"),
+                        "episodes": node.get("episodes"),
+                        "season_year": node.get("seasonYear"),
+                        "average_score": node.get("averageScore"),
+                        "site_url": node.get("siteUrl"),
+                        "relation_type": rel_type,
+                        "from_watched_title": src_title,
+                        "from_my_score": my_score,
+                    }
+
+        candidates = sorted(
+            missing.values(),
+            key=lambda x: (int(x.get("from_my_score") or 0), int(x.get("average_score") or 0)),
+            reverse=True,
+        )[:limit]
+
+        if check_availability and candidates:
+            res_map = await self.resolver.resolve_many_anilist(
+                [(int(c["anilist_id"]), c.get("mal_id")) for c in candidates]
+            )
+            for c in candidates:
+                res = res_map.get(int(c["anilist_id"]))
+                if res and res.series_id:
+                    c["series_id"] = res.series_id
+                    matrix = await self.get_series_release_matrix(res.series_id)
+                    c["anime365_available"] = matrix.get("total_main_episodes", 0) > 0
+                    c["has_bd"] = matrix.get("has_bd")
+                    c["coverage_by_type"] = matrix.get("coverage_by_type")
+                else:
+                    c["series_id"] = None
+                    c["anime365_available"] = False
+
+        return {
+            "total_missing_found": len(missing),
+            "returned": len(candidates),
+            "missing_installments": candidates,
+        }
+
+    async def resolve_stream_or_play(
+        self,
+        *,
+        series_id: int,
+        mal_id: int | None,
+        episode_number: int,
+        translation_id: int | None = None,
+        translation_type: str | None = None,
+        author_pattern: str | None = None,
+        quality_type: str | None = None,
+        secondary_sub_lang: Literal["subRu", "subEn", "subJa", "subUk"] | None = None,
+        launch_player: Literal["none", "iina", "mpv", "browser"] = "none",
+    ) -> dict[str, Any]:
+        """Resolve watch URL, subtitles, AniSkip, optional stream, and safe local playback."""
+        series = await self.a365.get_series_by_id(series_id)
+        ep = next(
+            (e for e in (series.episodes or []) if parse_main_episode_int(e) == episode_number),
+            None,
+        )
+        if ep is None:
+            raise ValueError(f"Episode {episode_number} not found in series {series_id}.")
+
+        translations = await self.a365.get_translations_for_episodes([int(ep.id)])
+        chosen: Translation | None = None
+
+        if translation_id is not None:
+            chosen = next((t for t in translations if int(t.id) == translation_id), None)
+            if chosen is None:
+                chosen = await self.a365.get_translation_by_id(translation_id)
+        else:
+            pref = await self.store.resolve_studio_pref(series_id=series_id)
+            use_type = translation_type or (pref.get("translation_type") if pref else None)
+            use_author = author_pattern or (pref.get("author_pattern") if pref else None)
+            use_qual = quality_type or (pref.get("quality_type") if pref else None)
+
+            filtered = [
+                t
+                for t in translations
+                if t.is_active != 0
+                and (not use_type or t.type == use_type)
+                and (not use_qual or t.quality_type == use_qual)
+                and _author_matches(t, use_author)
+            ]
+            if not filtered:
+                filtered = [t for t in translations if t.is_active != 0]
+            filtered.sort(
+                key=lambda t: (1 if t.quality_type == "bd" else 0, int(t.height or 0)),
+                reverse=True,
+            )
+            chosen = filtered[0] if filtered else None
+
+        if chosen is None:
+            raise ValueError(f"No active translation found for episode {episode_number}.")
+
+        tid = int(chosen.id)
+        is_softsub = bool(chosen.type and chosen.type.startswith("sub"))
+
+        # Download local .ass subtitle(s) if requested for player launch.
+        primary_sub_path: str | None = None
+        secondary_sub_path: str | None = None
+        if is_softsub and launch_player in {"iina", "mpv"}:
+            try:
+                doc, _ = await self.subtitles.ensure_indexed(chosen, episode_int=episode_number)
+                primary_sub_path = doc.get("raw_path")
+            except Exception:
+                primary_sub_path = None
+
+        if secondary_sub_lang:
+            sec_tr = self.subtitles.pick_subtitle_translation(
+                translations,
+                lang_type=secondary_sub_lang,
+                preferred_quality=chosen.quality_type,
+            )
+            if sec_tr is not None:
+                try:
+                    sec_doc, _ = await self.subtitles.ensure_indexed(
+                        sec_tr, episode_int=episode_number
+                    )
+                    secondary_sub_path = sec_doc.get("raw_path")
+                except Exception:
+                    secondary_sub_path = None
+
+        stream_info: dict[str, Any] | None = None
+        stream_error: str | None = None
+        if self.a365.has_token:
+            try:
+                embed = await self.a365.get_translation_embed(tid)
+                # Keep exact order of multipart stream[].urls (sequential segments, not mirrors).
+                stream_info = {
+                    "embed_url": embed.embed_url,
+                    "subtitles_url": embed.subtitles_url,
+                    "subtitles_vtt_url": embed.subtitles_vtt_url,
+                    "streams": [
+                        {
+                            "height": s.height,
+                            "segment_count": len(s.urls),
+                            "is_multipart": len(s.urls) > 1,
+                            "urls": s.urls,
+                        }
+                        for s in (embed.stream or [])
+                    ],
+                }
+            except Exception as exc:
+                stream_error = str(exc)
+
+        aniskip = await self.subtitles.get_aniskip_times(mal_id, episode_number) if mal_id else []
+
+        launched: dict[str, Any] = {"player": launch_player, "launched": False}
+        if launch_player == "browser" and chosen.url:
+            cmd = ["open", chosen.url] if sys.platform == "darwin" else ["xdg-open", chosen.url]
+            subprocess.Popen(cmd)
+            launched = {"player": "browser", "launched": True, "url": chosen.url}
+        elif launch_player in {"iina", "mpv"}:
+            if not stream_info or not stream_info.get("streams"):
+                launched["error"] = (
+                    stream_error
+                    or "Direct stream unavailable (requires Anime365 premium access_token)."
+                )
+            else:
+                best_stream = max(stream_info["streams"], key=lambda s: int(s["height"] or 0))
+                urls: list[str] = best_stream["urls"]
+                if not urls:
+                    launched["error"] = "No stream URLs returned."
+                elif launch_player == "iina":
+                    iina_cli = shutil.which("iina") or (
+                        "/Applications/IINA.app/Contents/MacOS/iina-cli"
+                        if shutil.which("/Applications/IINA.app/Contents/MacOS/iina-cli")
+                        else None
+                    )
+                    if not iina_cli:
+                        launched["error"] = "IINA CLI not found (`iina` or IINA.app)."
+                    else:
+                        cmd = [iina_cli, "--no-stdin"]
+                        if primary_sub_path:
+                            cmd.append(f"--mpv-sub-files={primary_sub_path}")
+                        if secondary_sub_path:
+                            cmd.append("--mpv-secondary-sid=auto")
+                            cmd.append(f"--mpv-sub-files-append={secondary_sub_path}")
+                        cmd.extend(urls)
+                        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        launched = {
+                            "player": "iina",
+                            "launched": True,
+                            "height": best_stream["height"],
+                            "segments": len(urls),
+                            "primary_sub": primary_sub_path,
+                            "secondary_sub": secondary_sub_path,
+                        }
+                elif launch_player == "mpv":
+                    mpv_bin = shutil.which("mpv")
+                    if not mpv_bin:
+                        launched["error"] = "mpv not found on PATH."
+                    else:
+                        cmd = [mpv_bin]
+                        if primary_sub_path:
+                            cmd.append(f"--sub-file={primary_sub_path}")
+                        if secondary_sub_path:
+                            cmd.append(f"--secondary-sub-file={secondary_sub_path}")
+                        cmd.extend(urls)
+                        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        launched = {
+                            "player": "mpv",
+                            "launched": True,
+                            "height": best_stream["height"],
+                            "segments": len(urls),
+                            "primary_sub": primary_sub_path,
+                            "secondary_sub": secondary_sub_path,
+                        }
+
+        return {
+            "series_id": series_id,
+            "episode_id": int(ep.id),
+            "episode_number": episode_number,
+            "translation": {
+                "translation_id": tid,
+                "type": chosen.type,
+                "quality_type": chosen.quality_type,
+                "height": chosen.height,
+                "authors": chosen.authors_summary,
+                "watch_url": chosen.url,
+                "public_ass_url": self.a365.public_subtitle_url(tid, "ass") if is_softsub else None,
+                "public_vtt_url": self.a365.public_subtitle_url(tid, "vtt") if is_softsub else None,
+            },
+            "stream": stream_info,
+            "stream_error": stream_error,
+            "aniskip": aniskip,
+            "playback": launched,
+        }

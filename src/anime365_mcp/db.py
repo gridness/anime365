@@ -1,0 +1,842 @@
+# This Source Code Form is subject to the terms of the King Public
+# License No Claude, v. 1.0 (KPLNC-1.0), including Exhibit B (No Claude
+# Exclusion and Reservation of Rights), and is "Incompatible With
+# Secondary Licenses" as defined therein. If a copy of KPLNC-1.0 was not
+# distributed with this file, You can obtain one at
+# https://github.com/gridness/kplnc/blob/main/LICENSE.
+
+"""Async SQLite (WAL + FTS5) store for catalog IDs, 3-way sync, caches, and subtitles."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS series_index (
+    series_id INTEGER PRIMARY KEY,
+    anilist_id INTEGER,
+    mal_id INTEGER,
+    anidb_id INTEGER,
+    title_romaji TEXT,
+    title_ru TEXT,
+    title_en TEXT,
+    series_type TEXT,
+    episodes_count INTEGER,
+    is_airing INTEGER,
+    is_active INTEGER,
+    year INTEGER,
+    season TEXT,
+    url TEXT,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_series_anilist ON series_index(anilist_id);
+CREATE INDEX IF NOT EXISTS idx_series_mal ON series_index(mal_id);
+CREATE INDEX IF NOT EXISTS idx_series_anidb ON series_index(anidb_id);
+
+CREATE TABLE IF NOT EXISTS fribb_map (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    anilist_id INTEGER,
+    mal_id INTEGER,
+    anidb_id INTEGER,
+    tvdb_id INTEGER,
+    tmdb_id INTEGER,
+    kitsu_id INTEGER,
+    imdb_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_fribb_anilist ON fribb_map(anilist_id);
+CREATE INDEX IF NOT EXISTS idx_fribb_mal ON fribb_map(mal_id);
+CREATE INDEX IF NOT EXISTS idx_fribb_anidb ON fribb_map(anidb_id);
+
+CREATE TABLE IF NOT EXISTS id_overrides (
+    anilist_id INTEGER PRIMARY KEY,
+    series_id INTEGER NOT NULL,
+    episode_offset INTEGER NOT NULL DEFAULT 0,
+    max_episodes INTEGER,
+    note TEXT,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_baseline (
+    anilist_id INTEGER NOT NULL,
+    series_id INTEGER NOT NULL,
+    base_al_status TEXT,
+    base_al_progress INTEGER,
+    base_al_score_raw INTEGER,
+    base_al_updated_at INTEGER,
+    base_a365_status TEXT,
+    base_a365_episodes INTEGER,
+    base_a365_score INTEGER,
+    base_a365_updated_at TEXT,
+    last_synced_at INTEGER NOT NULL,
+    PRIMARY KEY (anilist_id, series_id)
+);
+
+CREATE TABLE IF NOT EXISTS sync_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    anilist_id INTEGER,
+    series_id INTEGER,
+    action TEXT NOT NULL,
+    detail_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sync_audit_run ON sync_audit(run_id);
+
+CREATE TABLE IF NOT EXISTS studio_prefs (
+    scope_key TEXT PRIMARY KEY,
+    translation_type TEXT,
+    author_pattern TEXT,
+    quality_type TEXT,
+    min_height INTEGER,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS translation_cache (
+    series_id INTEGER PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    is_airing INTEGER NOT NULL DEFAULT 0,
+    checked_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subtitle_docs (
+    translation_id INTEGER PRIMARY KEY,
+    series_id INTEGER NOT NULL,
+    anilist_id INTEGER,
+    episode_id INTEGER NOT NULL,
+    episode_int INTEGER,
+    lang TEXT NOT NULL,
+    quality_type TEXT,
+    authors TEXT,
+    line_count INTEGER NOT NULL,
+    char_count INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    raw_path TEXT,
+    indexed_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sub_docs_series ON subtitle_docs(series_id);
+CREATE INDEX IF NOT EXISTS idx_sub_docs_anilist ON subtitle_docs(anilist_id);
+CREATE INDEX IF NOT EXISTS idx_sub_docs_lang ON subtitle_docs(lang);
+
+CREATE TABLE IF NOT EXISTS subtitle_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    translation_id INTEGER NOT NULL
+        REFERENCES subtitle_docs(translation_id) ON DELETE CASCADE,
+    line_index INTEGER NOT NULL,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    style TEXT,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sub_lines_trans_idx
+    ON subtitle_lines(translation_id, line_index);
+CREATE INDEX IF NOT EXISTS idx_sub_lines_trans_ms
+    ON subtitle_lines(translation_id, start_ms);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_fts USING fts5(
+    text,
+    content='subtitle_lines',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS subtitle_lines_ai AFTER INSERT ON subtitle_lines BEGIN
+    INSERT INTO subtitle_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS subtitle_lines_ad AFTER DELETE ON subtitle_lines BEGIN
+    INSERT INTO subtitle_fts(subtitle_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS subtitle_lines_au AFTER UPDATE ON subtitle_lines BEGIN
+    INSERT INTO subtitle_fts(subtitle_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO subtitle_fts(rowid, text) VALUES (new.id, new.text);
+END;
+"""
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+class Store:
+    """Async SQLite store shared across MCP tools and sync worker."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._conn: aiosqlite.Connection | None = None
+
+    async def open(self) -> None:
+        if self._conn is not None:
+            return
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(self.db_path)
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA synchronous=NORMAL;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.executescript(SCHEMA_SQL)
+        await conn.commit()
+        self._conn = conn
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Store is not open; call await store.open() first.")
+        return self._conn
+
+    # ----- Meta -----
+
+    async def get_meta(self, key: str) -> str | None:
+        async with self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)) as cur:
+            row = await cur.fetchone()
+            return str(row["value"]) if row else None
+
+    async def set_meta(self, key: str, value: str) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO meta(key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+            """,
+            (key, value, _now()),
+        )
+        await self.conn.commit()
+
+    # ----- Series Index -----
+
+    async def upsert_series_batch(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        now = _now()
+        params = [
+            (
+                r["series_id"],
+                r.get("anilist_id"),
+                r.get("mal_id"),
+                r.get("anidb_id"),
+                r.get("title_romaji"),
+                r.get("title_ru"),
+                r.get("title_en"),
+                r.get("series_type"),
+                r.get("episodes_count"),
+                r.get("is_airing"),
+                r.get("is_active"),
+                r.get("year"),
+                r.get("season"),
+                r.get("url"),
+                now,
+            )
+            for r in rows
+        ]
+        await self.conn.executemany(
+            """
+            INSERT INTO series_index(
+                series_id, anilist_id, mal_id, anidb_id,
+                title_romaji, title_ru, title_en, series_type,
+                episodes_count, is_airing, is_active, year, season, url, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(series_id) DO UPDATE SET
+                anilist_id=excluded.anilist_id,
+                mal_id=excluded.mal_id,
+                anidb_id=excluded.anidb_id,
+                title_romaji=excluded.title_romaji,
+                title_ru=excluded.title_ru,
+                title_en=excluded.title_en,
+                series_type=excluded.series_type,
+                episodes_count=excluded.episodes_count,
+                is_airing=excluded.is_airing,
+                is_active=excluded.is_active,
+                year=excluded.year,
+                season=excluded.season,
+                url=excluded.url,
+                updated_at=excluded.updated_at
+            """,
+            params,
+        )
+        await self.conn.commit()
+        return len(params)
+
+    async def lookup_series_by_id(self, series_id: int) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT * FROM series_index WHERE series_id = ?", (series_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def lookup_series_by_anilist(self, anilist_id: int) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT * FROM series_index WHERE anilist_id = ? "
+            "ORDER BY is_active DESC, series_id ASC",
+            (anilist_id,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def lookup_series_by_mal(self, mal_id: int) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT * FROM series_index WHERE mal_id = ? ORDER BY is_active DESC, series_id ASC",
+            (mal_id,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def lookup_series_by_anidb(self, anidb_id: int) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT * FROM series_index WHERE anidb_id = ? ORDER BY is_active DESC, series_id ASC",
+            (anidb_id,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def lookup_series_bulk_by_anilist(
+        self, anilist_ids: list[int]
+    ) -> dict[int, dict[str, Any]]:
+        if not anilist_ids:
+            return {}
+        result: dict[int, dict[str, Any]] = {}
+        for i in range(0, len(anilist_ids), 500):
+            chunk = anilist_ids[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                f"SELECT * FROM series_index WHERE anilist_id IN ({placeholders}) "
+                "ORDER BY is_active DESC, series_id ASC"
+            )
+            async with self.conn.execute(sql, chunk) as cur:
+                for row in await cur.fetchall():
+                    d = dict(row)
+                    aid = d["anilist_id"]
+                    if aid is not None and aid not in result:
+                        result[aid] = d
+        return result
+
+    async def lookup_series_bulk_by_mal(self, mal_ids: list[int]) -> dict[int, dict[str, Any]]:
+        if not mal_ids:
+            return {}
+        result: dict[int, dict[str, Any]] = {}
+        for i in range(0, len(mal_ids), 500):
+            chunk = mal_ids[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                f"SELECT * FROM series_index WHERE mal_id IN ({placeholders}) "
+                "ORDER BY is_active DESC, series_id ASC"
+            )
+            async with self.conn.execute(sql, chunk) as cur:
+                for row in await cur.fetchall():
+                    d = dict(row)
+                    mid = d["mal_id"]
+                    if mid is not None and mid not in result:
+                        result[mid] = d
+        return result
+
+    async def get_max_series_id(self) -> int:
+        async with self.conn.execute("SELECT COALESCE(MAX(series_id), 0) FROM series_index") as cur:
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
+    async def search_series_index(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        like = f"%{query.strip()}%"
+        async with self.conn.execute(
+            """
+            SELECT * FROM series_index
+            WHERE title_romaji LIKE ? OR title_ru LIKE ? OR title_en LIKE ?
+            ORDER BY is_active DESC, year DESC, series_id DESC
+            LIMIT ?
+            """,
+            (like, like, like, limit),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    # ----- Fribb cross-DB map -----
+
+    async def replace_fribb_map(self, rows: list[dict[str, Any]]) -> int:
+        await self.conn.execute("DELETE FROM fribb_map")
+        params = [
+            (
+                r.get("anilist_id"),
+                r.get("mal_id"),
+                r.get("anidb_id"),
+                r.get("thetvdb_id") or r.get("tvdb_id"),
+                r.get("themoviedb_id") or r.get("tmdb_id"),
+                r.get("kitsu_id"),
+                r.get("imdb_id"),
+            )
+            for r in rows
+            if r.get("anilist_id") or r.get("mal_id") or r.get("anidb_id")
+        ]
+        await self.conn.executemany(
+            """
+            INSERT INTO fribb_map(
+                anilist_id, mal_id, anidb_id, tvdb_id, tmdb_id, kitsu_id, imdb_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            params,
+        )
+        await self.conn.commit()
+        await self.set_meta("fribb_synced_at", str(_now()))
+        return len(params)
+
+    async def lookup_fribb_by_anilist(self, anilist_id: int) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT * FROM fribb_map WHERE anilist_id = ? LIMIT 1", (anilist_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def lookup_fribb_by_mal(self, mal_id: int) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT * FROM fribb_map WHERE mal_id = ? LIMIT 1", (mal_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    # ----- ID Overrides -----
+
+    async def get_override_by_anilist(self, anilist_id: int) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT * FROM id_overrides WHERE anilist_id = ?", (anilist_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_overrides_by_series(self, series_id: int) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT * FROM id_overrides WHERE series_id = ? ORDER BY episode_offset ASC",
+            (series_id,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def set_override(
+        self,
+        anilist_id: int,
+        series_id: int,
+        *,
+        episode_offset: int = 0,
+        max_episodes: int | None = None,
+        note: str | None = None,
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO id_overrides(
+                anilist_id, series_id, episode_offset, max_episodes, note, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(anilist_id) DO UPDATE SET
+                series_id=excluded.series_id,
+                episode_offset=excluded.episode_offset,
+                max_episodes=excluded.max_episodes,
+                note=excluded.note,
+                updated_at=excluded.updated_at
+            """,
+            (anilist_id, series_id, episode_offset, max_episodes, note, _now()),
+        )
+        await self.conn.commit()
+
+    async def list_overrides(self) -> list[dict[str, Any]]:
+        async with self.conn.execute("SELECT * FROM id_overrides ORDER BY anilist_id ASC") as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    # ----- 3-Way Sync Baseline & Audit -----
+
+    async def get_all_sync_baselines(self) -> dict[tuple[int, int], dict[str, Any]]:
+        async with self.conn.execute("SELECT * FROM sync_baseline") as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+        return {(int(r["anilist_id"]), int(r["series_id"])): r for r in rows}
+
+    async def upsert_sync_baseline(
+        self,
+        *,
+        anilist_id: int,
+        series_id: int,
+        base_al_status: str | None,
+        base_al_progress: int | None,
+        base_al_score_raw: int | None,
+        base_al_updated_at: int | None,
+        base_a365_status: str | None,
+        base_a365_episodes: int | None,
+        base_a365_score: int | None,
+        base_a365_updated_at: str | None,
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO sync_baseline(
+                anilist_id, series_id,
+                base_al_status, base_al_progress, base_al_score_raw, base_al_updated_at,
+                base_a365_status, base_a365_episodes, base_a365_score, base_a365_updated_at,
+                last_synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(anilist_id, series_id) DO UPDATE SET
+                base_al_status=excluded.base_al_status,
+                base_al_progress=excluded.base_al_progress,
+                base_al_score_raw=excluded.base_al_score_raw,
+                base_al_updated_at=excluded.base_al_updated_at,
+                base_a365_status=excluded.base_a365_status,
+                base_a365_episodes=excluded.base_a365_episodes,
+                base_a365_score=excluded.base_a365_score,
+                base_a365_updated_at=excluded.base_a365_updated_at,
+                last_synced_at=excluded.last_synced_at
+            """,
+            (
+                anilist_id,
+                series_id,
+                base_al_status,
+                base_al_progress,
+                base_al_score_raw,
+                base_al_updated_at,
+                base_a365_status,
+                base_a365_episodes,
+                base_a365_score,
+                base_a365_updated_at,
+                _now(),
+            ),
+        )
+        await self.conn.commit()
+
+    async def record_sync_audit(
+        self,
+        run_id: str,
+        action: str,
+        detail: dict[str, Any],
+        *,
+        anilist_id: int | None = None,
+        series_id: int | None = None,
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO sync_audit(run_id, anilist_id, series_id, action, detail_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, anilist_id, series_id, action, json.dumps(detail, ensure_ascii=False), _now()),
+        )
+        await self.conn.commit()
+
+    async def get_recent_sync_audit(self, limit: int = 30) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT * FROM sync_audit ORDER BY id DESC LIMIT ?", (limit,)
+        ) as cur:
+            rows = []
+            for r in await cur.fetchall():
+                d = dict(r)
+                d["detail"] = json.loads(d.pop("detail_json"))
+                rows.append(d)
+            return rows
+
+    # ----- Studio Preferences -----
+
+    async def get_studio_pref(self, scope_key: str) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT * FROM studio_prefs WHERE scope_key = ?", (scope_key,)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def resolve_studio_pref(
+        self, *, anilist_id: int | None = None, series_id: int | None = None
+    ) -> dict[str, Any] | None:
+        candidates: list[str] = []
+        if anilist_id is not None:
+            candidates.append(f"al:{anilist_id}")
+        if series_id is not None:
+            candidates.append(f"a365:{series_id}")
+        candidates.append("global")
+        for key in candidates:
+            pref = await self.get_studio_pref(key)
+            if pref:
+                return pref
+        return None
+
+    async def set_studio_pref(
+        self,
+        scope_key: str,
+        *,
+        translation_type: str | None = None,
+        author_pattern: str | None = None,
+        quality_type: str | None = None,
+        min_height: int | None = None,
+    ) -> dict[str, Any]:
+        now = _now()
+        await self.conn.execute(
+            """
+            INSERT INTO studio_prefs(
+                scope_key, translation_type, author_pattern, quality_type, min_height, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scope_key) DO UPDATE SET
+                translation_type=excluded.translation_type,
+                author_pattern=excluded.author_pattern,
+                quality_type=excluded.quality_type,
+                min_height=excluded.min_height,
+                updated_at=excluded.updated_at
+            """,
+            (scope_key, translation_type, author_pattern, quality_type, min_height, now),
+        )
+        await self.conn.commit()
+        return {
+            "scope_key": scope_key,
+            "translation_type": translation_type,
+            "author_pattern": author_pattern,
+            "quality_type": quality_type,
+            "min_height": min_height,
+            "updated_at": now,
+        }
+
+    async def delete_studio_pref(self, scope_key: str) -> bool:
+        cur = await self.conn.execute("DELETE FROM studio_prefs WHERE scope_key = ?", (scope_key,))
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def list_studio_prefs(self) -> list[dict[str, Any]]:
+        async with self.conn.execute("SELECT * FROM studio_prefs ORDER BY scope_key ASC") as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    # ----- Translation Cache -----
+
+    async def get_translation_cache(
+        self, series_id: int, *, max_age_seconds: int
+    ) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT payload_json, checked_at FROM translation_cache WHERE series_id = ?",
+            (series_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            if not row:
+                return None
+            if _now() - int(row["checked_at"]) > max_age_seconds:
+                return None
+            return json.loads(row["payload_json"])
+
+    async def set_translation_cache(
+        self, series_id: int, payload: dict[str, Any], *, is_airing: bool = False
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO translation_cache(series_id, payload_json, is_airing, checked_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(series_id) DO UPDATE SET
+                payload_json=excluded.payload_json,
+                is_airing=excluded.is_airing,
+                checked_at=excluded.checked_at
+            """,
+            (series_id, json.dumps(payload, ensure_ascii=False), 1 if is_airing else 0, _now()),
+        )
+        await self.conn.commit()
+
+    # ----- Subtitles + FTS5 -----
+
+    async def upsert_subtitle_doc(
+        self,
+        *,
+        translation_id: int,
+        series_id: int,
+        anilist_id: int | None,
+        episode_id: int,
+        episode_int: int | None,
+        lang: str,
+        quality_type: str | None,
+        authors: str | None,
+        duration_ms: int,
+        raw_path: str | None,
+        lines: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        char_count = sum(len(line["text"]) for line in lines)
+        now = _now()
+        await self.conn.execute(
+            "DELETE FROM subtitle_lines WHERE translation_id = ?", (translation_id,)
+        )
+        await self.conn.execute(
+            """
+            INSERT INTO subtitle_docs(
+                translation_id, series_id, anilist_id, episode_id, episode_int,
+                lang, quality_type, authors, line_count, char_count, duration_ms,
+                raw_path, indexed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(translation_id) DO UPDATE SET
+                series_id=excluded.series_id,
+                anilist_id=excluded.anilist_id,
+                episode_id=excluded.episode_id,
+                episode_int=excluded.episode_int,
+                lang=excluded.lang,
+                quality_type=excluded.quality_type,
+                authors=excluded.authors,
+                line_count=excluded.line_count,
+                char_count=excluded.char_count,
+                duration_ms=excluded.duration_ms,
+                raw_path=excluded.raw_path,
+                indexed_at=excluded.indexed_at
+            """,
+            (
+                translation_id,
+                series_id,
+                anilist_id,
+                episode_id,
+                episode_int,
+                lang,
+                quality_type,
+                authors,
+                len(lines),
+                char_count,
+                duration_ms,
+                raw_path,
+                now,
+            ),
+        )
+        await self.conn.executemany(
+            """
+            INSERT INTO subtitle_lines(
+                translation_id, line_index, start_ms, end_ms, style, text
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    translation_id,
+                    idx,
+                    int(line["start_ms"]),
+                    int(line["end_ms"]),
+                    line.get("style"),
+                    line["text"],
+                )
+                for idx, line in enumerate(lines)
+            ],
+        )
+        await self.conn.commit()
+        return {
+            "translation_id": translation_id,
+            "series_id": series_id,
+            "anilist_id": anilist_id,
+            "episode_id": episode_id,
+            "episode_int": episode_int,
+            "lang": lang,
+            "line_count": len(lines),
+            "char_count": char_count,
+            "duration_ms": duration_ms,
+        }
+
+    async def get_subtitle_doc(self, translation_id: int) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT * FROM subtitle_docs WHERE translation_id = ?", (translation_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def get_subtitle_lines(
+        self,
+        translation_id: int,
+        *,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT line_index, start_ms, end_ms, style, text
+            FROM subtitle_lines
+            WHERE translation_id = ?
+            ORDER BY line_index ASC
+            LIMIT ? OFFSET ?
+            """,
+            (translation_id, limit, offset),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_all_subtitle_lines(self, translation_id: int) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT line_index, start_ms, end_ms, style, text
+            FROM subtitle_lines
+            WHERE translation_id = ?
+            ORDER BY line_index ASC
+            """,
+            (translation_id,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def search_subtitle_fts(
+        self,
+        query: str,
+        *,
+        lang: str | None = None,
+        series_ids: list[int] | None = None,
+        anilist_ids: list[int] | None = None,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        where_clauses = ["subtitle_fts MATCH ?"]
+        params: list[Any] = [query]
+        if lang:
+            where_clauses.append("d.lang = ?")
+            params.append(lang)
+        if series_ids:
+            ph = ",".join("?" for _ in series_ids)
+            where_clauses.append(f"d.series_id IN ({ph})")
+            params.extend(series_ids)
+        if anilist_ids:
+            ph = ",".join("?" for _ in anilist_ids)
+            where_clauses.append(f"d.anilist_id IN ({ph})")
+            params.extend(anilist_ids)
+
+        where_sql = " AND ".join(where_clauses)
+        count_sql = f"""
+            SELECT COUNT(*)
+            FROM subtitle_fts f
+            JOIN subtitle_lines l ON l.id = f.rowid
+            JOIN subtitle_docs d ON d.translation_id = l.translation_id
+            WHERE {where_sql}
+        """
+        async with self.conn.execute(count_sql, params) as cur:
+            row = await cur.fetchone()
+            total = int(row[0]) if row else 0
+
+        data_sql = f"""
+            SELECT
+                l.translation_id, l.line_index, l.start_ms, l.end_ms, l.text,
+                d.series_id, d.anilist_id, d.episode_id, d.episode_int,
+                d.lang, d.quality_type, d.authors,
+                s.title_romaji, s.title_ru, s.title_en,
+                bm25(subtitle_fts) AS rank_score
+            FROM subtitle_fts f
+            JOIN subtitle_lines l ON l.id = f.rowid
+            JOIN subtitle_docs d ON d.translation_id = l.translation_id
+            LEFT JOIN series_index s ON s.series_id = d.series_id
+            WHERE {where_sql}
+            ORDER BY rank_score ASC
+            LIMIT ? OFFSET ?
+        """
+        async with self.conn.execute(data_sql, [*params, limit, offset]) as cur:
+            matches = [dict(r) for r in await cur.fetchall()]
+        return {
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + len(matches) < total,
+            "matches": matches,
+        }
+
+    async def get_stats(self) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        for table in (
+            "series_index",
+            "fribb_map",
+            "id_overrides",
+            "sync_baseline",
+            "studio_prefs",
+            "translation_cache",
+            "subtitle_docs",
+            "subtitle_lines",
+        ):
+            async with self.conn.execute(f"SELECT COUNT(*) FROM {table}") as cur:
+                row = await cur.fetchone()
+                counts[table] = int(row[0]) if row else 0
+        meta: dict[str, str] = {}
+        async with self.conn.execute("SELECT key, value FROM meta") as cur:
+            for r in await cur.fetchall():
+                meta[str(r["key"])] = str(r["value"])
+        return {"counts": counts, "meta": meta, "db_path": str(self.db_path)}

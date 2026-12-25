@@ -1,0 +1,60 @@
+[project]
+name = "anime365-mcp"
+version = "0.1.0"
+description = "Unified Anime365 (Smotret-Anime) and AniList MCP server, bidirectional sync daemon, and subtitle/immersion toolkit"
+readme = "README.md"
+license = "LicenseRef-KPLNC-1.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [
+    { name = "gridness" },
+]
+keywords = ["mcp", "anime365", "smotret-anime", "anilist", "fastmcp", "subtitles", "anki", "sync"]
+dependencies = [
+    "aiolimiter>=1.2.1",
+    "aiosqlite>=0.21.0",
+    "anime365>=2.0.0",
+    "fastmcp>=2.0.0",
+    "httpx>=0.28.0",
+    "keyring>=25.0.0",
+    "platformdirs>=4.3.0",
+    "pydantic>=2.10.0",
+    "pysubs2>=1.8.0",
+    "rapidfuzz>=3.10.0",
+    "tenacity>=9.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/gridness/anime365-mcp"
+Repository = "https://github.com/gridness/anime365-mcp"
+
+[project.scripts]
+anime365-mcp = "anime365_mcp.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/anime365_mcp"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "respx>=0.22.0",
+    "ruff>=0.9.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008"]

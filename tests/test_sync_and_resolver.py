@@ -1,0 +1,319 @@
+# This Source Code Form is subject to the terms of the King Public
+# License No Claude, v. 1.0 (KPLNC-1.0), including Exhibit B (No Claude
+# Exclusion and Reservation of Rights), and is "Incompatible With
+# Secondary Licenses" as defined therein. If a copy of KPLNC-1.0 was not
+# distributed with this file, You can obtain one at
+# https://github.com/gridness/kplnc/blob/main/LICENSE.
+
+"""Tests for 3-way merge sync engine, split-entry resolver, and episode filtering."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from anime365_mcp.anime365_client import (
+    AnimeListEntry,
+    AnimeListSeries,
+    Episode,
+    parse_main_episode_int,
+)
+from anime365_mcp.db import Store
+from anime365_mcp.resolver import IdResolver
+from anime365_mcp.sync_engine import SyncEngine
+
+
+class FakeAniList:
+    def __init__(self, entries: list[dict[str, Any]]) -> None:
+        self.entries = {int(e["mediaId"]): dict(e) for e in entries}
+        self.has_token = True
+        self.saved_calls: list[dict[str, Any]] = []
+        self.deleted_ids: list[int] = []
+
+    async def get_user_lists(self, **_: Any) -> list[dict[str, Any]]:
+        return list(self.entries.values())
+
+    async def get_list_entry_for_media(self, media_id: int) -> dict[str, Any] | None:
+        return self.entries.get(media_id)
+
+    async def save_list_entry(self, media_id: int, **kwargs: Any) -> dict[str, Any]:
+        self.saved_calls.append({"media_id": media_id, **kwargs})
+        existing = self.entries.get(
+            media_id,
+            {
+                "id": media_id + 1000,
+                "mediaId": media_id,
+                "status": "PLANNING",
+                "progress": 0,
+                "score": 0,
+                "updatedAt": 100,
+            },
+        )
+        if kwargs.get("status") is not None:
+            existing["status"] = kwargs["status"]
+        if kwargs.get("progress") is not None:
+            existing["progress"] = kwargs["progress"]
+        if kwargs.get("score_raw") is not None:
+            existing["score"] = kwargs["score_raw"]
+        existing["updatedAt"] = int(existing.get("updatedAt") or 100) + 1
+        self.entries[media_id] = existing
+        return existing
+
+    async def delete_list_entry(self, entry_id: int) -> bool:
+        self.deleted_ids.append(entry_id)
+        return True
+
+    async def get_media_details(self, **_: Any) -> dict[str, Any] | None:
+        return None
+
+
+class FakeAnime365:
+    def __init__(self, entries: list[AnimeListEntry]) -> None:
+        self.entries = {e.series_id: e for e in entries}
+        self.has_token = True
+        self.upsert_calls: list[dict[str, Any]] = []
+        self.deleted_series: list[int] = []
+
+    async def get_all_my_anime_list(self, **_: Any) -> list[AnimeListEntry]:
+        return list(self.entries.values())
+
+    async def upsert_my_anime_list_entry(
+        self,
+        series_id: int,
+        *,
+        status: Any = None,
+        episodes: int | None = None,
+        score: int | None = None,
+        comment: str | None = None,
+    ) -> AnimeListEntry:
+        self.upsert_calls.append(
+            {
+                "series_id": series_id,
+                "status": status,
+                "episodes": episodes,
+                "score": score,
+                "comment": comment,
+            }
+        )
+        cur = self.entries.get(series_id)
+        entry = AnimeListEntry(
+            id=cur.id if cur else series_id + 500,
+            seriesId=series_id,
+            status=status or (cur.status if cur else "planned"),
+            episodes=episodes if episodes is not None else (cur.episodes if cur else 0),
+            score=score if score is not None else (cur.score if cur else 0),
+            comment=comment if comment is not None else (cur.comment if cur else None),
+            updatedDateTime="2026-12-25T12:00:00Z",
+            series=cur.series
+            if cur
+            else AnimeListSeries(id=series_id, title=f"Series {series_id}", posterUrl=""),
+        )
+        self.entries[series_id] = entry
+        return entry
+
+    async def delete_from_my_anime_list(self, series_id: int) -> bool:
+        self.deleted_series.append(series_id)
+        self.entries.pop(series_id, None)
+        return True
+
+    async def get_series_by_mal_ids(self, mal_ids: list[int]) -> list[Any]:
+        return []
+
+
+def _make_al(
+    media_id: int, mal_id: int | None, status: str, progress: int, score: int, title: str
+) -> dict[str, Any]:
+    return {
+        "id": media_id + 1000,
+        "mediaId": media_id,
+        "status": status,
+        "progress": progress,
+        "score": score,
+        "updatedAt": 1700000000,
+        "media": {"id": media_id, "idMal": mal_id, "title": {"romaji": title}},
+    }
+
+
+def _make_a365(
+    series_id: int, status: str, episodes: int, score: int, title: str
+) -> AnimeListEntry:
+    return AnimeListEntry(
+        id=series_id + 100,
+        seriesId=series_id,
+        status=status,  # type: ignore[arg-type]
+        episodes=episodes,
+        score=score,
+        updatedDateTime="2026-12-25T11:00:00Z",
+        series=AnimeListSeries(id=series_id, title=title, posterUrl=""),
+    )
+
+
+def _ep(ep_id: int, ep_int: str, ep_type: str = "tv", is_active: int = 1) -> Episode:
+    return Episode(
+        id=ep_id,
+        seriesId=1,
+        episodeFull=f"Episode {ep_int}",
+        episodeInt=ep_int,
+        episodeTitle="",
+        episodeType=ep_type,
+        firstUploadedDateTime="2026-01-01 00:00:00",
+        isActive=is_active,
+        isFirstUploaded=1,
+    )
+
+
+def test_parse_main_episode_int_filters_non_progress_episodes() -> None:
+    assert parse_main_episode_int(_ep(1, "1", "tv", 1)) == 1
+    assert parse_main_episode_int(_ep(2, "12.5", "tv", 1)) is None
+    assert parse_main_episode_int(_ep(3, "-6", "preview", 1)) is None
+    assert parse_main_episode_int(_ep(4, "1", "opening", 1)) is None
+    assert parse_main_episode_int(_ep(5, "2", "tv", 0)) is None
+
+
+@pytest.mark.asyncio
+async def test_sync_3way_merge_preserves_repeating_decimal_scores_and_splits(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "sync.db")
+    await store.open()
+    try:
+        await store.upsert_series_batch(
+            [
+                {
+                    "series_id": 10,
+                    "anilist_id": 100,
+                    "mal_id": 1000,
+                    "title_romaji": "Show A",
+                    "is_active": 1,
+                },
+                {
+                    "series_id": 20,
+                    "anilist_id": 200,
+                    "mal_id": 2000,
+                    "title_romaji": "Show B",
+                    "is_active": 1,
+                },
+                {
+                    "series_id": 30,
+                    "anilist_id": 300,
+                    "mal_id": 3000,
+                    "title_romaji": "Show C",
+                    "is_active": 1,
+                },
+                {
+                    "series_id": 40,
+                    "anilist_id": 400,
+                    "mal_id": 4000,
+                    "title_romaji": "Show D",
+                    "is_active": 1,
+                },
+                {
+                    "series_id": 26139,
+                    "anilist_id": 146984,
+                    "mal_id": 51535,
+                    "title_romaji": "AoT Final",
+                    "is_active": 1,
+                },
+            ]
+        )
+
+        # Baseline for Show B (AniList REPEATING + decimal score 85; Anime365 advanced ep 4 -> 5!)
+        await store.upsert_sync_baseline(
+            anilist_id=200,
+            series_id=20,
+            base_al_status="REPEATING",
+            base_al_progress=4,
+            base_al_score_raw=85,
+            base_al_updated_at=1700000000,
+            base_a365_status="watching",
+            base_a365_episodes=4,
+            base_a365_score=8,
+            base_a365_updated_at="2026-12-24T10:00:00Z",
+        )
+
+        # Baseline for Show D (deleted remotely on A365 -> must NOT auto-delete AniList!)
+        await store.upsert_sync_baseline(
+            anilist_id=400,
+            series_id=40,
+            base_al_status="CURRENT",
+            base_al_progress=3,
+            base_al_score_raw=0,
+            base_al_updated_at=1700000000,
+            base_a365_status="watching",
+            base_a365_episodes=3,
+            base_a365_score=0,
+            base_a365_updated_at="2026-12-24T10:00:00Z",
+        )
+
+        al = FakeAniList(
+            [
+                _make_al(100, 1000, "PLANNING", 0, 0, "Show A"),  # AniList only -> create on A365
+                _make_al(
+                    200, 2000, "REPEATING", 4, 85, "Show B"
+                ),  # A365 moved to ep 5 -> keep REPEATING + 85
+                _make_al(
+                    400, 4000, "CURRENT", 3, 0, "Show D"
+                ),  # Missing on A365 after baseline -> conflict
+                # AoT split entries mapping to same series 26139 -> must be skipped safely!
+                _make_al(146984, 51535, "COMPLETED", 1, 90, "AoT Part 1"),
+                _make_al(162314, None, "COMPLETED", 1, 95, "AoT Part 2"),
+            ]
+        )
+        a365 = FakeAnime365(
+            [
+                _make_a365(20, "watching", 5, 8, "Show B"),  # Watched ep 5 on Apple TV
+                _make_a365(30, "watching", 7, 9, "Show C"),  # A365 only -> create on AniList
+                _make_a365(26139, "completed", 2, 9, "AoT Final"),
+            ]
+        )
+        resolver = IdResolver(store, a365, al)  # type: ignore[arg-type]
+        engine = SyncEngine(store, a365, al, resolver)  # type: ignore[arg-type]
+
+        # Dry run makes zero writes.
+        preview = await engine.sync(dry_run=True)
+        assert preview["summary"]["applied_or_planned"] == 3
+        assert preview["summary"]["conflicts"] == 1
+        assert preview["summary"]["split_entries_skipped"] == 1
+        assert not al.saved_calls and not a365.upsert_calls
+
+        # Live run applies cleanly.
+        res = await engine.sync(dry_run=False)
+        assert res["summary"]["applied_or_planned"] == 3
+        assert res["summary"]["conflicts"] == 1
+
+        # Verify Show B kept REPEATING and decimal score 85 while advancing progress to 5!
+        b_save = next(c for c in al.saved_calls if c["media_id"] == 200)
+        assert b_save["status"] == "REPEATING"
+        assert b_save["progress"] == 5
+        assert b_save["score_raw"] == 85
+
+        # Verify Show A created on A365 and Show C created on AniList.
+        assert any(c["series_id"] == 10 and c["status"] == "planned" for c in a365.upsert_calls)
+        assert any(
+            c["media_id"] == 300 and c["progress"] == 7 and c["score_raw"] == 90
+            for c in al.saved_calls
+        )
+        # Show D was NOT deleted on AniList.
+        assert not al.deleted_ids
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_resolver_builtin_split_override(tmp_path: Path) -> None:
+    store = Store(tmp_path / "res.db")
+    await store.open()
+    try:
+        al = FakeAniList([])
+        a365 = FakeAnime365([])
+        resolver = IdResolver(store, a365, al)  # type: ignore[arg-type]
+
+        part2 = await resolver.resolve(anilist_id=162314)
+        assert part2.series_id == 26139
+        assert part2.episode_offset == 1
+        assert part2.max_episodes == 1
+        assert part2.source == "override"
+    finally:
+        await store.close()
