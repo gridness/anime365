@@ -1,6 +1,6 @@
 [project]
 name = "anime365-mcp"
-version = "0.1.0"
+version = "0.0.0"
 description = "Unified Anime365 (Smotret-Anime) and AniList MCP server, bidirectional sync daemon, and subtitle/immersion toolkit"
 readme = "README.md"
 license = "LicenseRef-KPLNC-1.0"
