@@ -13,20 +13,33 @@ AI-first **Anime365 (Smotret-Anime)** + **AniList** CLI, headless 2-way 3-way-me
 
 ## Install
 
+### Ask your agent
+
+Paste this into Antigravity, Claude Code, Codex, or any coding agent:
+
+> Install the `anime365` CLI and its bundled Agent Skill from https://github.com/gridness/anime365 (`uv tool install git+https://github.com/gridness/anime365 && anime365 skill install`), verify with `anime365 status --text`, and help me authenticate AniList/Anime365 if needed.
+
+### Manual (`uv`)
+
+Requires [`uv`](https://docs.astral.sh/uv/) (`brew install uv`).
+
 ```bash
-# Latest GitHub Release wheel (recommended) or directly from Git:
+# 1. Install the CLI
 uv tool install git+https://github.com/gridness/anime365
 
-# Install the bundled Agent Skill (Antigravity / Claude / Codex):
-anime365 skill install
-anime365 skill status --text
+# 2. Install the bundled Agent Skill (~/.agents/skills/anime365; or --target claude|codex|all)
+anime365 skill install --text
+
+# 3. Verify CLI, skill, and auth/cache status
+anime365 --version && anime365 skill status --text && anime365 status --text
 ```
+
+> **Agent install notes:** Run steps 1–3 non-interactively. If `series_index=0`, run `anime365 index refresh` to seed the local catalog ID index. Do not block on interactive OAuth/password prompts — if credentials are missing, ask the user to run `anime365 auth anilist` (or pass `--username <name>` for read-only) and `anime365 auth anime365` in their terminal.
 
 Upgrade later:
 
 ```bash
-uv tool upgrade anime365-cli
-anime365 skill install
+uv tool upgrade anime365-cli && anime365 skill install --text
 ```
 
 ## Authentication (Optional for Public Commands, Stored in OS Keychain)

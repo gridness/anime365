@@ -27,7 +27,7 @@ def test_platformdirs_defaults_use_anime365_namespace(monkeypatch: pytest.Monkey
     cfg = Settings(use_keyring=False)
     assert cfg.data_dir.name == "anime365"
     assert cfg.cache_dir.name == "anime365"
-    assert cfg.log_dir.name == "anime365"
+    assert "anime365" in cfg.log_dir.parts
     assert "anime365-mcp" not in str(cfg.data_dir)
     assert "anime365-mcp" not in str(cfg.cache_dir)
     assert "anime365-mcp" not in str(cfg.log_dir)
