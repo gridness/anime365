@@ -549,3 +549,198 @@ async def test_watchability_studio_pref_merge_sampling_and_merged_list_in_sync(
             assert by_id[201]["in_sync"] is False
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_resolve_stream_or_play_attaches_subs_on_cold_cache_and_dual_subs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from anime365.errors import Anime365Error
+
+    from anime365_mcp import watchability as watch_mod
+    from anime365_mcp.anime365_client import (
+        EmbedTranslation,
+        Series,
+        StreamOption,
+        Translation,
+    )
+    from anime365_mcp.config import Settings
+    from anime365_mcp.subtitles import SubtitleEngine
+    from anime365_mcp.watchability import WatchabilityEngine, _build_player_cmd
+
+    sample_ass = (
+        "[Script Info]\nScriptType: v4.00+\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
+        "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Привет\n"
+    )
+
+    class FakePlaybackA365:
+        has_token = True
+
+        def __init__(self) -> None:
+            self.fail_ass_ids: set[int] = set()
+
+        async def get_series_by_id(self, series_id: int, **_: Any) -> Series:
+            return Series(id=series_id, isAiring=0, episodes=[_ep(52687, "1", "ova", 1)])
+
+        async def get_translations_for_episodes(
+            self, episode_ids: list[int], **_: Any
+        ) -> list[Translation]:
+            return [
+                Translation(
+                    id=4275795,
+                    seriesId=866,
+                    episodeId=episode_ids[0],
+                    type="subRu",
+                    qualityType="bd",
+                    height=720,
+                    authorsSummary="Shift",
+                    url="https://smotret-anime.co/watch/1",
+                ),
+                Translation(
+                    id=4275799,
+                    seriesId=866,
+                    episodeId=episode_ids[0],
+                    type="subEn",
+                    qualityType="bd",
+                    height=720,
+                    authorsSummary="CBT",
+                    url="https://smotret-anime.co/watch/2",
+                ),
+            ]
+
+        async def fetch_subtitle_text(self, tid: int, *, fmt: str = "ass") -> tuple[str, str]:
+            if tid in self.fail_ass_ids:
+                raise Anime365Error(404, "hardsub only")
+            return sample_ass, f"https://smotret-anime.app/translations/{fmt}/{tid}"
+
+        async def get_translation_embed(self, translation_id: int) -> EmbedTranslation:
+            return EmbedTranslation(
+                embedUrl=f"https://smotret-anime.co/translations/embed/{translation_id}",
+                stream=[StreamOption(height=720, urls=["https://cdn.example/ep1.mp4"])],
+            )
+
+        def public_subtitle_url(self, tid: int, fmt: str = "ass") -> str:
+            return f"https://smotret-anime.app/translations/{fmt}/{tid}"
+
+    # Unit-check player CLI builder directly (no --mpv-sub-files-append or --secondary-sub-file).
+    assert _build_player_cmd(
+        "iina",
+        "/usr/local/bin/iina",
+        ["https://cdn/v.mp4"],
+        primary_sub_path="/a/1.ass",
+        secondary_sub_path="/b/2.ass",
+    ) == [
+        "/usr/local/bin/iina",
+        "--no-stdin",
+        f"--mpv-sub-files=/a/1.ass{os.pathsep}/b/2.ass",
+        "--mpv-sid=1",
+        "--mpv-secondary-sid=2",
+        "https://cdn/v.mp4",
+    ]
+    assert _build_player_cmd(
+        "mpv",
+        "/usr/local/bin/mpv",
+        ["https://cdn/v.mp4"],
+        primary_sub_path="/a/1.ass",
+        secondary_sub_path="/b/2.ass",
+    ) == [
+        "/usr/local/bin/mpv",
+        "--sub-file=/a/1.ass",
+        "--sub-file=/b/2.ass",
+        "--sid=1",
+        "--secondary-sid=2",
+        "https://cdn/v.mp4",
+    ]
+
+    launched_cmds: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **_: Any) -> Any:
+        launched_cmds.append(list(cmd))
+        return object()
+
+    monkeypatch.setattr(watch_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        watch_mod.shutil,
+        "which",
+        lambda name: f"/fake/{Path(name).name}",
+    )
+
+    settings = Settings(data_dir=tmp_path, use_keyring=False)
+    store = Store(settings.db_path)
+    await store.open()
+    try:
+        fake_a365 = FakePlaybackA365()
+        fake_al = FakeAniList([])
+        resolver = IdResolver(store, fake_a365, fake_al)  # type: ignore[arg-type]
+        subs = SubtitleEngine(settings, store, fake_a365)  # type: ignore[arg-type]
+        watch = WatchabilityEngine(
+            settings,
+            store,
+            fake_a365,  # type: ignore[arg-type]
+            fake_al,  # type: ignore[arg-type]
+            resolver,
+            subs,
+        )
+
+        # Cold cache: first-ever launch in IINA MUST attach the downloaded .ass file!
+        res_iina = await watch.resolve_stream_or_play(
+            series_id=866,
+            mal_id=None,
+            anilist_id=8577,
+            episode_number=1,
+            translation_id=4275795,
+            launch_player="iina",
+        )
+        expected_ru = str(settings.subs_dir / "4275795.ass")
+        assert res_iina["playback"]["launched"] is True
+        assert res_iina["playback"]["primary_sub"] == expected_ru
+        assert Path(expected_ru).is_file()
+        assert f"--mpv-sub-files={expected_ru}" in launched_cmds[-1]
+        assert "--mpv-sid=1" in launched_cmds[-1]
+
+        # Delete cached raw file on disk -> dual-sub launch in mpv re-downloads primary + secondary.
+        Path(expected_ru).unlink()
+        res_mpv = await watch.resolve_stream_or_play(
+            series_id=866,
+            mal_id=None,
+            anilist_id=8577,
+            episode_number=1,
+            translation_id=4275795,
+            secondary_sub_lang="subEn",
+            launch_player="mpv",
+        )
+        expected_en = str(settings.subs_dir / "4275799.ass")
+        assert res_mpv["playback"]["primary_sub"] == expected_ru
+        assert res_mpv["playback"]["secondary_sub"] == expected_en
+        assert Path(expected_ru).is_file() and Path(expected_en).is_file()
+        assert f"--sub-file={expected_ru}" in launched_cmds[-1]
+        assert f"--sub-file={expected_en}" in launched_cmds[-1]
+        assert "--sid=1" in launched_cmds[-1]
+        assert "--secondary-sid=2" in launched_cmds[-1]
+
+        # When softsub download fails (e.g., hardsub 404), surface subtitle_error clearly.
+        Path(expected_ru).unlink()
+        fake_a365.fail_ass_ids.add(4275795)
+        res_err = await watch.resolve_stream_or_play(
+            series_id=866,
+            mal_id=None,
+            anilist_id=8577,
+            episode_number=1,
+            translation_id=4275795,
+            launch_player="iina",
+        )
+        assert res_err["playback"]["launched"] is True
+        assert res_err["playback"]["primary_sub"] is None
+        assert "hardsub only" in res_err["playback"]["subtitle_error"]
+    finally:
+        await store.close()

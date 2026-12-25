@@ -10,12 +10,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import statistics
 import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from rapidfuzz import fuzz
@@ -85,6 +87,44 @@ def _parse_iso_ts(raw: str | None) -> int | None:
             except ValueError:
                 continue
         return None
+
+
+def _build_player_cmd(
+    player: Literal["iina", "mpv"],
+    binary: str,
+    urls: list[str],
+    *,
+    primary_sub_path: str | None = None,
+    secondary_sub_path: str | None = None,
+) -> list[str]:
+    """Build local IINA/mpv argv with explicit primary and optional dual-sub tracks."""
+    subs: list[str] = []
+    if primary_sub_path:
+        subs.append(primary_sub_path)
+    if secondary_sub_path and secondary_sub_path not in subs:
+        subs.append(secondary_sub_path)
+
+    if player == "iina":
+        cmd = [binary, "--no-stdin"]
+        if subs:
+            # IINA forwards --mpv-* via mpv_set_property_string, which rejects
+            # CLI-only list suffixes like sub-files-append (-3 property not found).
+            cmd.append(f"--mpv-sub-files={os.pathsep.join(subs)}")
+            cmd.append("--mpv-sid=1")
+        if len(subs) >= 2:
+            cmd.append("--mpv-secondary-sid=2")
+        cmd.extend(urls)
+        return cmd
+
+    cmd = [binary]
+    for sub_path in subs:
+        cmd.append(f"--sub-file={sub_path}")
+    if len(subs) >= 1:
+        cmd.append("--sid=1")
+    if len(subs) >= 2:
+        cmd.append("--secondary-sid=2")
+    cmd.extend(urls)
+    return cmd
 
 
 class WatchabilityEngine:
@@ -903,17 +943,24 @@ class WatchabilityEngine:
         tid = int(chosen.id)
         is_softsub = bool(chosen.type and chosen.type.startswith("sub"))
 
-        # Download local .ass subtitle(s) if requested for player launch.
+        # Download local .ass/.vtt subtitle(s) if requested for player launch.
         primary_sub_path: str | None = None
         secondary_sub_path: str | None = None
+        subtitle_error: str | None = None
         if is_softsub and launch_player in {"iina", "mpv"}:
             try:
                 doc, _ = await self.subtitles.ensure_indexed(
-                    chosen, anilist_id=anilist_id, episode_int=episode_number
+                    chosen,
+                    anilist_id=anilist_id,
+                    episode_int=episode_number,
+                    require_raw_file=True,
                 )
-                primary_sub_path = doc.get("raw_path")
-            except Exception:
+                raw_path = doc.get("raw_path")
+                if raw_path and Path(str(raw_path)).is_file():
+                    primary_sub_path = str(raw_path)
+            except Exception as exc:
                 primary_sub_path = None
+                subtitle_error = str(exc)
 
         if secondary_sub_lang:
             sec_candidates = self.subtitles.rank_subtitle_translations(
@@ -922,11 +969,16 @@ class WatchabilityEngine:
                 preferred_quality=chosen.quality_type,
             )
             sec_hit = await self.subtitles.ensure_first_available(
-                sec_candidates, anilist_id=anilist_id, episode_int=episode_number
+                sec_candidates,
+                anilist_id=anilist_id,
+                episode_int=episode_number,
+                require_raw_file=launch_player in {"iina", "mpv"},
             )
             if sec_hit is not None:
                 _, sec_doc, _ = sec_hit
-                secondary_sub_path = sec_doc.get("raw_path")
+                sec_raw = sec_doc.get("raw_path")
+                if sec_raw and str(sec_raw) != primary_sub_path and Path(str(sec_raw)).is_file():
+                    secondary_sub_path = str(sec_raw)
 
         stream_info: dict[str, Any] | None = None
         stream_error: str | None = None
@@ -978,13 +1030,13 @@ class WatchabilityEngine:
                     if not iina_cli:
                         launched["error"] = "IINA CLI not found (`iina` or IINA.app)."
                     else:
-                        cmd = [iina_cli, "--no-stdin"]
-                        if primary_sub_path:
-                            cmd.append(f"--mpv-sub-files={primary_sub_path}")
-                        if secondary_sub_path:
-                            cmd.append("--mpv-secondary-sid=auto")
-                            cmd.append(f"--mpv-sub-files-append={secondary_sub_path}")
-                        cmd.extend(urls)
+                        cmd = _build_player_cmd(
+                            "iina",
+                            iina_cli,
+                            urls,
+                            primary_sub_path=primary_sub_path,
+                            secondary_sub_path=secondary_sub_path,
+                        )
                         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         launched = {
                             "player": "iina",
@@ -994,17 +1046,20 @@ class WatchabilityEngine:
                             "primary_sub": primary_sub_path,
                             "secondary_sub": secondary_sub_path,
                         }
+                        if subtitle_error:
+                            launched["subtitle_error"] = subtitle_error
                 elif launch_player == "mpv":
                     mpv_bin = shutil.which("mpv")
                     if not mpv_bin:
                         launched["error"] = "mpv not found on PATH."
                     else:
-                        cmd = [mpv_bin]
-                        if primary_sub_path:
-                            cmd.append(f"--sub-file={primary_sub_path}")
-                        if secondary_sub_path:
-                            cmd.append(f"--secondary-sub-file={secondary_sub_path}")
-                        cmd.extend(urls)
+                        cmd = _build_player_cmd(
+                            "mpv",
+                            mpv_bin,
+                            urls,
+                            primary_sub_path=primary_sub_path,
+                            secondary_sub_path=secondary_sub_path,
+                        )
                         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         launched = {
                             "player": "mpv",
@@ -1014,6 +1069,8 @@ class WatchabilityEngine:
                             "primary_sub": primary_sub_path,
                             "secondary_sub": secondary_sub_path,
                         }
+                        if subtitle_error:
+                            launched["subtitle_error"] = subtitle_error
 
         return {
             "series_id": series_id,

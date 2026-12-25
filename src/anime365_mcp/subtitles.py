@@ -166,9 +166,16 @@ def parse_and_clean_subtitles(
     raw_text: str,
     *,
     include_signs: bool = False,
+    fmt: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Parse ASS/VTT/SRT with pysubs2, stripping vector drawings, signs, and animation spam."""
-    subs = pysubs2.SSAFile.from_string(raw_text)
+    try:
+        subs = pysubs2.SSAFile.from_string(raw_text)
+    except Exception:
+        if fmt:
+            subs = pysubs2.SSAFile.from_string(raw_text, format_=fmt)
+        else:
+            raise
     cleaned: list[dict[str, Any]] = []
     max_end = 0
 
@@ -342,6 +349,7 @@ class SubtitleEngine:
         episode_int: int | None = None,
         include_signs: bool = False,
         force_refresh: bool = False,
+        require_raw_file: bool = False,
     ) -> tuple[Translation, dict[str, Any], list[dict[str, Any]]] | None:
         """Try ranked subtitle candidates in order, skipping hardsub-only 404 tracks."""
         for tr in candidates:
@@ -352,6 +360,7 @@ class SubtitleEngine:
                     episode_int=episode_int,
                     include_signs=include_signs,
                     force_refresh=force_refresh,
+                    require_raw_file=require_raw_file,
                 )
                 if lines:
                     return tr, doc, lines
@@ -367,22 +376,29 @@ class SubtitleEngine:
         episode_int: int | None = None,
         include_signs: bool = False,
         force_refresh: bool = False,
+        require_raw_file: bool = False,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Download public .ass/.vtt if not cached, clean via pysubs2, and store in FTS5."""
         tid = int(translation.id)
         if not force_refresh:
             existing = await self.store.get_subtitle_doc(tid)
             if existing:
-                if include_signs and existing.get("raw_path"):
-                    raw_file = Path(str(existing["raw_path"]))
-                    if raw_file.is_file():
+                raw_path_val = existing.get("raw_path")
+                raw_file = Path(str(raw_path_val)) if raw_path_val else None
+                raw_file_ok = bool(raw_file and raw_file.is_file())
+                if not require_raw_file or raw_file_ok:
+                    if include_signs and raw_file_ok and raw_file is not None:
                         raw_cached = raw_file.read_text(encoding="utf-8")
-                        signed_lines, _ = parse_and_clean_subtitles(raw_cached, include_signs=True)
+                        signed_lines, _ = parse_and_clean_subtitles(
+                            raw_cached,
+                            include_signs=True,
+                            fmt=raw_file.suffix.lstrip(".") or None,
+                        )
                         for idx, item in enumerate(signed_lines):
                             item["line_index"] = idx
                         return existing, signed_lines
-                lines = await self.store.get_all_subtitle_lines(tid)
-                return existing, lines
+                    lines = await self.store.get_all_subtitle_lines(tid)
+                    return existing, lines
 
         raw_text: str | None = None
         ext = "ass"
@@ -396,7 +412,9 @@ class SubtitleEngine:
         raw_path = self.settings.subs_dir / f"{tid}.{ext}"
         raw_path.write_text(raw_text, encoding="utf-8")
 
-        lines, duration_ms = parse_and_clean_subtitles(raw_text, include_signs=include_signs)
+        lines, duration_ms = parse_and_clean_subtitles(
+            raw_text, include_signs=include_signs, fmt=ext
+        )
         doc = await self.store.upsert_subtitle_doc(
             translation_id=tid,
             series_id=int(translation.series_id or 0),

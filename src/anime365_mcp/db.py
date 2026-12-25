@@ -850,9 +850,13 @@ class Store:
             "episode_id": episode_id,
             "episode_int": episode_int,
             "lang": lang,
+            "quality_type": quality_type,
+            "authors": authors,
             "line_count": len(lines),
             "char_count": char_count,
             "duration_ms": duration_ms,
+            "raw_path": raw_path,
+            "indexed_at": now,
         }
 
     async def get_subtitle_doc(self, translation_id: int) -> dict[str, Any] | None:

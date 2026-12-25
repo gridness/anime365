@@ -236,7 +236,18 @@ async def test_ensure_first_available_skips_hardsub_404(tmp_path: Path) -> None:
         picked, doc, lines = hit
         assert picked.id == 2
         assert doc["line_count"] == 2
+        assert doc["quality_type"] == "tv"
+        assert doc["raw_path"] is not None
+        assert Path(doc["raw_path"]).is_file()
         assert len(lines) == 2
+
+        # Deleting the raw file on disk + require_raw_file=True transparently re-downloads it.
+        raw_file = Path(doc["raw_path"])
+        raw_file.unlink()
+        assert not raw_file.exists()
+        doc_refreshed, _ = await engine.ensure_indexed(picked, require_raw_file=True)
+        assert doc_refreshed["raw_path"] == str(raw_file)
+        assert raw_file.is_file()
 
         # Re-querying cached translation with include_signs=True returns sign lines from raw file
         # without clobbering the dialogue-only FTS5 index.
