@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/gridness/anime365-mcp/compare/v0.1.0...v0.1.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* resolve Fribb schema, AniList stats/rate-limits, FTS5 escaping, and Anime365 lookups ([e1f71ea](https://github.com/gridness/anime365-mcp/commit/e1f71ea5528e9c7c86bc20cb88807d99dc41671b))
+
 ## 0.1.0 (2026-12-25)
 
 
