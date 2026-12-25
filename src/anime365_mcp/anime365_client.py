@@ -192,6 +192,7 @@ class Anime365Client:
     ) -> None:
         self.settings = settings
         self._owns_http = http_client is None
+        self._token_override: str | None = None
         # Disable HTTP/2 (avoids CDN stalls) and automatic redirects (protects access_token).
         self._http = http_client or httpx.AsyncClient(
             http2=False,
@@ -217,10 +218,14 @@ class Anime365Client:
         return base[:-4] if base.endswith("/api") else base
 
     def refresh_token_from_settings(self) -> None:
-        self._sdk.access_token = self.settings.get_anime365_token()
+        if self._token_override is not None:
+            self._sdk.access_token = self._token_override or None
+        else:
+            self._sdk.access_token = self.settings.get_anime365_token()
 
     def set_token(self, token: str | None) -> None:
-        self._sdk.access_token = token
+        self._token_override = token
+        self._sdk.access_token = token or None
 
     @property
     def has_token(self) -> bool:
@@ -245,11 +250,20 @@ class Anime365Client:
     # ----- Auth & User -----
 
     async def login(self, email: str, password: str) -> str:
-        return await self._sdk.login(email, password)
+        token = await self._sdk.login(email, password)
+        self.set_token(token)
+        return token
 
     async def get_me(self) -> User:
         self._require_token()
-        return User.model_validate(await self._sdk.request("/me"))
+        user = User.model_validate(await self._sdk.request("/me"))
+        if user.is_logined is False or user.id is None:
+            raise Anime365Error(
+                401,
+                "Anime365 rejected access_token (isLogined=false). "
+                "Re-authenticate with `anime365-mcp auth anime365`.",
+            )
+        return user
 
     async def get_dictionaries(self) -> dict[str, Any]:
         data = await self._sdk.request("/dictionaries")

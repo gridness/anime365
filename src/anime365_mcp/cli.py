@@ -194,61 +194,105 @@ async def _cmd_auth_status() -> int:
         await app.aclose()
 
 
-async def _cmd_auth_anilist(args: argparse.Namespace) -> int:
-    settings = Settings()
+def _extract_pasted_token(raw: str) -> str:
+    """Accept either a bare access_token or the full JSON copied from /api/accessToken."""
+    text = raw.strip().strip('"').strip("'")
+    if not text:
+        return ""
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                data = obj.get("data")
+                if isinstance(data, dict) and data.get("access_token"):
+                    return str(data["access_token"]).strip()
+                if obj.get("access_token"):
+                    return str(obj["access_token"]).strip()
+        except ValueError:
+            pass
+    return text
+
+
+async def _cmd_auth_anilist(args: argparse.Namespace, *, settings: Settings | None = None) -> int:
+    cfg = settings or Settings()
     if args.logout:
-        settings.clear_anilist_token()
+        cfg.clear_anilist_token()
         print("Cleared AniList token from Keychain.")
         return 0
     if args.username:
-        settings.set_anilist_username(args.username)
+        cfg.set_anilist_username(args.username)
         print(f"Saved public AniList username: {args.username}")
         if not args.token and not args.oauth:
             return 0
 
     token = args.token
     if not token:
-        client_id = args.client_id or settings.anilist_client_id
-        token = _capture_anilist_implicit_token(settings.anilist_redirect_uri, client_id)
+        client_id = args.client_id or cfg.anilist_client_id
+        token = _capture_anilist_implicit_token(cfg.anilist_redirect_uri, client_id)
 
-    app = AppContext(settings=settings)
+    app = AppContext(settings=cfg)
     try:
         app.anilist.set_token(token)
         viewer = await app.anilist.get_viewer()
-        backend = settings.set_anilist_token(token)
-        settings.set_anilist_username(str(viewer["name"]))
+        backend = cfg.set_anilist_token(token)
+        cfg.set_anilist_username(str(viewer["name"]))
         jwt_info = inspect_jwt_expiry(token)
         print(
             f"Connected AniList user `{viewer['name']}` (id={viewer['id']}); "
             f"token saved to {backend} (days remaining: {jwt_info.get('days_remaining')})."
         )
         return 0
+    except Exception as exc:
+        print(f"AniList authentication failed: {exc}", file=sys.stderr)
+        return 1
     finally:
         await app.aclose()
 
 
-async def _cmd_auth_anime365(args: argparse.Namespace) -> int:
-    settings = Settings()
+async def _cmd_auth_anime365(args: argparse.Namespace, *, settings: Settings | None = None) -> int:
+    cfg = settings or Settings()
     if args.logout:
-        settings.clear_anime365_token()
+        cfg.clear_anime365_token()
         print("Cleared Anime365 token from Keychain.")
         return 0
 
-    app = AppContext(settings=settings)
+    app = AppContext(settings=cfg)
     try:
-        token = args.token
-        if not token and args.email:
-            password = getpass.getpass("Anime365 password: ")
-            token = await app.a365.login(args.email, password)
-        elif not token:
-            url = f"{app.a365.active_api_url}/accessToken?app={settings.anime365_app_id}"
+        token = _extract_pasted_token(args.token) if args.token else ""
+        email = args.email
+
+        if not token and not email:
             print(
-                "For VK/Google/Shikimori accounts, open this URL while logged in to Anime365,\n"
-                "copy the `access_token` value from the JSON response, and paste it below:\n"
-                f"  {url}\n"
+                "Anime365 login method:\n"
+                "  [1] Email & password (default)\n"
+                "  [2] Browser /api/accessToken (for Google / VK / Shikimori accounts)"
             )
-            webbrowser.open(url)
-            token = getpass.getpass("Paste Anime365 access_token: ").strip()
+            choice = input("Choice [1/2]: ").strip() or "1"
+            if choice == "1":
+                email = input("Anime365 email: ").strip()
+                if not email:
+                    print("Email is required.", file=sys.stderr)
+                    return 1
+            elif choice == "2":
+                url = f"{app.a365.active_api_url}/accessToken?app={cfg.anime365_app_id}"
+                print(
+                    "\nOpen this URL while logged in to Anime365 in your browser,\n"
+                    "then paste either the `access_token` value or the whole JSON below:\n"
+                    f"  {url}\n"
+                )
+                webbrowser.open(url)
+                raw = getpass.getpass("Paste Anime365 access_token (or JSON): ")
+                token = _extract_pasted_token(raw)
+            else:
+                print(f"Invalid choice: {choice!r}. Expected 1 or 2.", file=sys.stderr)
+                return 1
+
+        if not token and email:
+            password = args.password or getpass.getpass("Anime365 password: ")
+            if not password:
+                print("Password is required.", file=sys.stderr)
+                return 1
+            token = await app.a365.login(email, password)
 
         if not token:
             print("No token provided.", file=sys.stderr)
@@ -256,12 +300,15 @@ async def _cmd_auth_anime365(args: argparse.Namespace) -> int:
 
         app.a365.set_token(token)
         me = await app.a365.get_me()
-        backend = settings.set_anime365_token(token)
+        backend = cfg.set_anime365_token(token)
         print(
             f"Connected Anime365 user `{me.name}` (id={me.id}, isPremium={me.is_premium}); "
             f"token saved to {backend}."
         )
         return 0
+    except Exception as exc:
+        print(f"Anime365 authentication failed: {exc}", file=sys.stderr)
+        return 1
     finally:
         await app.aclose()
 
@@ -395,9 +442,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_al.add_argument("--oauth", action="store_true", help="Force interactive OAuth flow.")
     p_al.add_argument("--logout", action="store_true", help="Remove AniList token from Keychain.")
 
-    p_a365 = auth_sub.add_parser("anime365", help="Authenticate Anime365 via token or email.")
+    p_a365 = auth_sub.add_parser(
+        "anime365", help="Authenticate Anime365 via email/password or token."
+    )
     p_a365.add_argument("--email", help="Login with Anime365 email & password.")
-    p_a365.add_argument("--token", help="Save an existing Anime365 access_token directly.")
+    p_a365.add_argument(
+        "--password",
+        help="Optional password for non-interactive login (prefer interactive prompt).",
+    )
+    p_a365.add_argument(
+        "--token", help="Save an existing Anime365 access_token (or JSON) directly."
+    )
     p_a365.add_argument(
         "--logout", action="store_true", help="Remove Anime365 token from Keychain."
     )
