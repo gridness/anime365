@@ -7,4 +7,4 @@
 
 """AI-first Anime365 (Smotret-Anime) and AniList CLI, 2-way sync daemon, and subtitle toolkit."""
 
-__version__ = "0.1.3"  # x-release-please-version
+__version__ = "0.2.0"  # x-release-please-version
