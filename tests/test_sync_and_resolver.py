@@ -74,11 +74,7 @@ class FakeAniList:
         self.batch_calls = getattr(self, "batch_calls", [])
         self.batch_calls.append({"media_ids": media_ids, "mal_ids": mal_ids})
         mapping = getattr(self, "mal_to_al", {})
-        return [
-            {"id": mapping[m], "idMal": m}
-            for m in (mal_ids or [])
-            if m in mapping
-        ]
+        return [{"id": mapping[m], "idMal": m} for m in (mal_ids or []) if m in mapping]
 
 
 class FakeAnime365:
@@ -742,5 +738,255 @@ async def test_resolve_stream_or_play_attaches_subs_on_cold_cache_and_dual_subs(
         assert res_err["playback"]["launched"] is True
         assert res_err["playback"]["primary_sub"] is None
         assert "hardsub only" in res_err["playback"]["subtitle_error"]
+        # Default include_streams="none" must omit huge raw CDN URLs from output!
+        assert "urls" not in (res_iina["stream"] or {})
+        assert res_iina["stream"]["available_heights"] == [720]
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_merged_diff_filters_compact_sync_releases_watch_urls_and_audio_clip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from fastmcp import Client
+
+    from anime365_mcp import watchability as watch_mod
+    from anime365_mcp.anime365_client import (
+        EmbedTranslation,
+        Series,
+        StreamOption,
+        Translation,
+    )
+    from anime365_mcp.config import Settings
+    from anime365_mcp.runtime import AppContext
+    from anime365_mcp.server import create_server
+
+    class FakeRichA365(FakeAnime365):
+        async def get_series_by_id(self, series_id: int, **_: Any) -> Series:
+            return Series(
+                id=series_id,
+                isAiring=0,
+                numberOfEpisodes=2,
+                url=f"https://smotret-anime.co/catalog/s-{series_id}",
+                episodes=[_ep(5001, "1", "ova", 1), _ep(5002, "2", "ova", 1)],
+            )
+
+        async def get_translations_for_episodes(
+            self, episode_ids: list[int], **_: Any
+        ) -> list[Translation]:
+            trs: list[Translation] = []
+            for eid in episode_ids:
+                for i in range(12):
+                    trs.append(
+                        Translation(
+                            id=eid * 100 + i,
+                            seriesId=866,
+                            episodeId=eid,
+                            type="subRu" if i < 10 else "raw",
+                            qualityType="bd" if i % 2 == 0 else "tv",
+                            height=1080 if i % 2 == 0 else 720,
+                            authorsSummary=f"Studio{i}",
+                            url=f"https://smotret-anime.co/watch/{eid}/{i}",
+                        )
+                    )
+            return trs
+
+        async def get_translation_embed(self, translation_id: int) -> EmbedTranslation:
+            return EmbedTranslation(
+                embedUrl=f"https://smotret-anime.co/translations/embed/{translation_id}",
+                stream=[
+                    StreamOption(height=1080, urls=["https://cdn.example/1080.mp4?" + "a" * 800]),
+                    StreamOption(height=360, urls=["https://cdn.example/360.mp4?" + "b" * 800]),
+                ],
+            )
+
+        async def get_my_anime_list_entry(self, series_id: int) -> Any:
+            return self.entries.get(series_id)
+
+        async def search_series(self, **_: Any) -> list[Any]:
+            return []
+
+        def public_subtitle_url(self, tid: int, fmt: str = "ass") -> str:
+            return f"https://smotret-anime.app/translations/{fmt}/{tid}"
+
+    class FakeRichAL(FakeAniList):
+        async def search_media(self, **_: Any) -> dict[str, Any]:
+            return {
+                "page": 1,
+                "has_next_page": False,
+                "media": [
+                    {
+                        "id": 6987,
+                        "idMal": 6987,
+                        "title": {"romaji": "Aki-Sora", "english": None},
+                        "format": "OVA",
+                        "status": "FINISHED",
+                        "episodes": 1,
+                        "mediaListEntry": {"status": "COMPLETED", "progress": 1, "score": 70},
+                    }
+                ],
+            }
+
+        async def get_media_details(self, **_: Any) -> dict[str, Any] | None:
+            return {
+                "id": 8577,
+                "idMal": 8577,
+                "title": {"romaji": "Aki-Sora: Yume no Naka"},
+                "format": "OVA",
+                "status": "FINISHED",
+                "episodes": 2,
+                "mediaListEntry": None,
+            }
+
+    settings = Settings(
+        data_dir=tmp_path,
+        use_keyring=False,
+        _anime365_token_override="tok",
+        _anilist_token_override="tok",
+    )
+    store = Store(settings.db_path)
+    await store.open()
+    await store.upsert_series_batch(
+        [
+            {"series_id": 10, "anilist_id": 100, "mal_id": 1000, "title_romaji": "Synced"},
+            {"series_id": 20, "anilist_id": 200, "mal_id": 2000, "title_romaji": "DiffShow"},
+            {"series_id": 30, "anilist_id": 300, "mal_id": 3000, "title_romaji": "OnlyAL"},
+            {"series_id": 40, "anilist_id": 400, "mal_id": 4000, "title_romaji": "OnlyA365"},
+            {"series_id": 50, "anilist_id": 500, "mal_id": 5000, "title_romaji": "SplitShow"},
+            {"series_id": 866, "anilist_id": 8577, "mal_id": 8577, "title_romaji": "Aki-Sora 2"},
+        ]
+    )
+    await store.set_meta("catalog_last_after_id", "48131")
+
+    al = FakeRichAL(
+        [
+            _make_al(100, 1000, "COMPLETED", 12, 80, "Synced"),
+            _make_al(200, 2000, "COMPLETED", 12, 90, "DiffShow"),
+            _make_al(300, 3000, "PLANNING", 0, 0, "OnlyAL"),
+            _make_al(500, 5000, "COMPLETED", 1, 80, "Split Part 1"),
+            _make_al(501, 5000, "DROPPED", 6, 50, "Split Part 2"),
+        ]
+    )
+    a365 = FakeRichA365(
+        [
+            _make_a365(10, "completed", 12, 8, "Synced"),
+            _make_a365(20, "watching", 7, 0, "DiffShow"),
+            _make_a365(40, "planned", 0, 0, "OnlyA365"),
+            _make_a365(50, "watching", 7, 0, "SplitShow"),
+        ]
+    )
+    ctx = AppContext(settings=settings, store=store, a365=a365, anilist=al)  # type: ignore[arg-type]
+    mcp = create_server(ctx)
+
+    try:
+        async with Client(mcp) as client:
+            # 1. get_my_lists summary_by_category + only_out_of_sync + diff_kind
+            cat = await client.call_tool(
+                "get_my_lists", {"source": "merged", "summary_by_category": True}
+            )
+            assert cat.data["summary"]["in_sync"] == 1
+            assert cat.data["summary"]["both_diff"] == 1
+            assert cat.data["summary"]["only_anilist"] == 1
+            assert cat.data["summary"]["only_anime365"] == 1
+            assert cat.data["summary"]["split"] == 2
+            assert cat.data["categories"]["both_diff"]["total"] == 1
+            assert "DiffShow" in cat.data["categories"]["both_diff"]["items"][0]
+
+            only_diff = await client.call_tool(
+                "get_my_lists", {"source": "merged", "only_out_of_sync": True}
+            )
+            assert only_diff.data["total"] == 5
+            assert all(not it["in_sync"] for it in only_diff.data["items"])
+
+            # 2. sync_lists compact (default) vs none vs full
+            s_compact = await client.call_tool(
+                "sync_lists", {"dry_run": True, "conflict_policy": "manual"}
+            )
+            assert s_compact.data["summary"]["actions_by_kind"] == {
+                "create_on_a365": 1,
+                "create_on_anilist": 1,
+            }
+            assert isinstance(s_compact.data["actions"][0], str)
+
+            s_none = await client.call_tool(
+                "sync_lists", {"dry_run": True, "include_actions": "none"}
+            )
+            assert "actions" not in s_none.data
+
+            # 3. search_anime includes catalog_index + my_list
+            sr = await client.call_tool("search_anime", {"query": "Aki Sora", "source": "anilist"})
+            assert sr.data["catalog_index"] == {"indexed": 6, "max_series_id": 48131}
+            assert sr.data["anilist"]["items"][0]["my_list"]["status"] == "COMPLETED"
+
+            # 4. get_anime attaches watch_urls directly on short OVA episodes
+            ga = await client.call_tool("get_anime", {"series_id": 866})
+            eps = ga.data["anime365"]["episodes"]
+            assert len(eps) == 2
+            assert "subRu" in eps[0]["watch_urls"] and "subRu" in eps[1]["watch_urls"]
+
+            # 5. get_episode_releases compact caps groups and shrinks payload vs full
+            rel_c = await client.call_tool(
+                "get_episode_releases",
+                {"series_id": 866, "episode_number": 1, "include_aniskip": False},
+            )
+            rel_f = await client.call_tool(
+                "get_episode_releases",
+                {
+                    "series_id": 866,
+                    "episode_number": 1,
+                    "include_aniskip": False,
+                    "compact": False,
+                },
+            )
+            assert len(rel_c.data["groups"]["subRu"]) == 8
+            assert rel_c.data["group_totals"]["subRu"] == 10
+            assert rel_c.data["truncated_groups"]["subRu"] == 2
+            assert len(json.dumps(rel_c.data)) < len(json.dumps(rel_f.data))
+
+            # 6. resolve_stream_or_play include_streams modes
+            rs_none = await client.call_tool(
+                "resolve_stream_or_play", {"series_id": 866, "episode_number": 1}
+            )
+            assert rs_none.data["stream"] is None
+            rs_best = await client.call_tool(
+                "resolve_stream_or_play",
+                {"series_id": 866, "episode_number": 1, "include_streams": "best"},
+            )
+            assert len(rs_best.data["stream"]["streams"]) == 1
+            assert rs_best.data["stream"]["streams"][0]["height"] == 1080
+
+            # 7. extract_audio_clip picks lowest-height stream (360p) & runs ffmpeg cleanly
+            ffmpeg_cmds: list[list[str]] = []
+
+            class FakeProc:
+                returncode = 0
+                stderr = ""
+
+            def fake_run(cmd: list[str], **_: Any) -> FakeProc:
+                ffmpeg_cmds.append(list(cmd))
+                Path(cmd[-1]).write_bytes(b"ID3fake-mp3-data")
+                return FakeProc()
+
+            monkeypatch.setattr(watch_mod.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+            monkeypatch.setattr(watch_mod.subprocess, "run", fake_run)
+
+            clip = await client.call_tool(
+                "extract_audio_clip",
+                {
+                    "series_id": 866,
+                    "episode_number": 1,
+                    "start_time": "12:19",
+                    "duration_sec": 10,
+                    "translation_type": "raw",
+                },
+            )
+            assert Path(clip.data["path"]).is_file()
+            assert clip.data["bytes"] == len(b"ID3fake-mp3-data")
+            assert clip.data["start_time"] == "12:19"
+            # Verify it selected the lowest-bandwidth 360p stream for -vn extraction
+            assert any("360.mp4" in arg for arg in ffmpeg_cmds[-1])
     finally:
         await store.close()

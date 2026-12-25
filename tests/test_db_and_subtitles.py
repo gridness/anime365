@@ -353,3 +353,200 @@ async def test_search_subtitle_fts_handles_punctuation_and_invalid_syntax(tmp_pa
         assert res6["total"] == 0
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_compact_subtitles_index_all_translations_and_compact_quotes(tmp_path: Path) -> None:
+    from typing import Any
+
+    from fastmcp import Client
+
+    from anime365_mcp.anime365_client import Episode, Series, Translation
+    from anime365_mcp.config import Settings
+    from anime365_mcp.runtime import AppContext
+    from anime365_mcp.server import create_server
+
+    ass_ac = (
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:12:19.00,0:12:22.00,Default,,0,0,0,,Okay, I'm all pumped up!\n"
+    )
+    ass_cr = (
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:12:19.00,0:12:22.00,Default,,0,0,0,,All right! I'm all fired up!\n"
+    )
+    ass_ru = (
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:12:19.20,0:12:22.00,Default,,0,0,0,,Отлично, я аж воспылал!\n"
+    )
+
+    class FakeMultiSubA365:
+        has_token = False
+
+        async def get_series_by_id(self, series_id: int, **_: Any) -> Series:
+            return Series(
+                id=series_id,
+                isAiring=0,
+                episodes=[
+                    Episode(
+                        id=4128,
+                        seriesId=series_id,
+                        episodeFull="Ep 1",
+                        episodeInt="1",
+                        episodeTitle="",
+                        episodeType="tv",
+                        firstUploadedDateTime="2026-01-01 00:00:00",
+                        isActive=1,
+                        isFirstUploaded=1,
+                    ),
+                    Episode(
+                        id=4130,
+                        seriesId=series_id,
+                        episodeFull="Ep 3",
+                        episodeInt="3",
+                        episodeTitle="",
+                        episodeType="tv",
+                        firstUploadedDateTime="2026-01-01 00:00:00",
+                        isActive=1,
+                        isFirstUploaded=1,
+                    ),
+                ],
+            )
+
+        async def get_translations_for_episodes(
+            self, episode_ids: list[int], **_: Any
+        ) -> list[Translation]:
+            out: list[Translation] = []
+            for eid in episode_ids:
+                out.extend(
+                    [
+                        Translation(
+                            id=eid * 10 + 1,
+                            seriesId=571,
+                            episodeId=eid,
+                            type="subEn",
+                            qualityType="bd",
+                            height=1080,
+                            authorsSummary="A&C",
+                        ),
+                        Translation(
+                            id=eid * 10 + 2,
+                            seriesId=571,
+                            episodeId=eid,
+                            type="subEn",
+                            qualityType="tv",
+                            height=720,
+                            authorsSummary="Crunchyroll",
+                        ),
+                        Translation(
+                            id=eid * 10 + 3,
+                            seriesId=571,
+                            episodeId=eid,
+                            type="subRu",
+                            qualityType="tv",
+                            height=720,
+                            authorsSummary="RuTeam",
+                        ),
+                    ]
+                )
+            return out
+
+        async def fetch_subtitle_text(self, tid: int, *, fmt: str = "ass") -> tuple[str, str]:
+            mod = tid % 10
+            text = ass_ac if mod == 1 else (ass_cr if mod == 2 else ass_ru)
+            return text, f"https://smotret-anime.app/translations/{fmt}/{tid}"
+
+        def public_subtitle_url(self, tid: int, fmt: str = "ass") -> str:
+            return f"https://smotret-anime.app/translations/{fmt}/{tid}"
+
+    settings = Settings(
+        data_dir=tmp_path,
+        use_keyring=False,
+        _anime365_token_override="",
+        _anilist_token_override="",
+    )
+    store = Store(settings.db_path)
+    await store.open()
+    await store.upsert_series_batch(
+        [
+            {
+                "series_id": 571,
+                "anilist_id": 6702,
+                "mal_id": 6702,
+                "title_romaji": "FAIRY TAIL",
+                "is_active": 1,
+            }
+        ]
+    )
+    ctx = AppContext(settings=settings, store=store, a365=FakeMultiSubA365())  # type: ignore[arg-type]
+    mcp = create_server(ctx)
+    try:
+        async with Client(mcp) as client:
+            # 1. get_episode_subtitles compact + author_pattern + dual-sub alignment
+            sub = await client.call_tool(
+                "get_episode_subtitles",
+                {
+                    "series_id": 571,
+                    "episode_number": 3,
+                    "primary_lang": "subEn",
+                    "secondary_lang": "subRu",
+                    "author_pattern": "Crunchyroll",
+                },
+            )
+            assert sub.data["primary"]["authors"] == "Crunchyroll"
+            assert "lines_text" in sub.data and "lines" not in sub.data
+            assert (
+                "12:19 [0] All right! I'm all fired up! || Отлично, я аж воспылал!"
+                in (sub.data["lines_text"])
+            )
+
+            # Non-matching author_pattern errors cleanly with available list
+            with pytest.raises(Exception, match="Available:"):
+                await client.call_tool(
+                    "get_episode_subtitles",
+                    {
+                        "series_id": 571,
+                        "episode_number": 3,
+                        "primary_lang": "subEn",
+                        "author_pattern": "NonExistentGroup",
+                    },
+                )
+
+            # 2. index_subtitles with episode_start=3 & all_translations=True indexes both A&C & CR
+            idx = await client.call_tool(
+                "index_subtitles",
+                {
+                    "series_id": 571,
+                    "lang": "subEn",
+                    "episode_start": 3,
+                    "episodes_per_series": 5,
+                    "all_translations": True,
+                },
+            )
+            assert idx.data["episodes_indexed"] == 1
+            assert idx.data["translations_indexed"] == 2
+
+            # Batch mode rejects all_translations=True
+            with pytest.raises(Exception, match="single anime"):
+                await client.call_tool(
+                    "index_subtitles",
+                    {"from_list_status": "COMPLETED", "all_translations": True},
+                )
+
+            # 3. search_quotes finds BOTH fansub & Crunchyroll in compact deduped format!
+            q_compact = await client.call_tool(
+                "search_quotes", {"query": '"fired up"', "series_id": 571}
+            )
+            assert q_compact.data["total"] == 1
+            assert q_compact.data["series"]["571"]["title"] == "FAIRY TAIL"
+            assert q_compact.data["translations"]["41302"]["authors"] == "Crunchyroll"
+            assert "tr:41302 ep3 12:19 [0]" in q_compact.data["matches"][0]
+
+            q_json = await client.call_tool(
+                "search_quotes", {"query": '"fired up"', "series_id": 571, "format": "json"}
+            )
+            assert len(json.dumps(q_compact.data)) < len(json.dumps(q_json.data))
+    finally:
+        await store.close()

@@ -517,6 +517,9 @@ class AniListClient:
         page: int = 1,
         per_page: int = 20,
     ) -> dict[str, Any]:
+        user_entry_block = (
+            "mediaListEntry { status progress score(format: POINT_100) }" if self.has_token else ""
+        )
         query = f"""
         query(
             $page: Int, $perPage: Int, $search: String,
@@ -539,6 +542,7 @@ class AniListClient:
                     sort: $sort
                 ) {{
                     {MEDIA_CARD_FIELDS}
+                    {user_entry_block}
                 }}
             }}
         }}

@@ -440,12 +440,14 @@ class SubtitleEngine:
         primary_lang: Literal["subJa", "subEn", "subRu", "subUk"] = "subJa",
         secondary_lang: Literal["subRu", "subEn", "subJa", "subUk"] | None = None,
         translation_id: int | None = None,
+        author_pattern: str | None = None,
         at_time: str | None = None,
         around_line: int | None = None,
         context_lines: int = 12,
         offset: int = 0,
-        limit: int = 60,
+        limit: int = 80,
         include_signs: bool = False,
+        output_format: Literal["compact", "json"] = "json",
     ) -> dict[str, Any]:
         """Fetch cleaned episode subtitles with optional dual-sub alignment & windowing."""
         series = await self.a365.get_series_by_id(series_id)
@@ -467,7 +469,27 @@ class SubtitleEngine:
                 include_signs=include_signs,
             )
         else:
-            candidates = self.rank_subtitle_translations(translations, lang_type=primary_lang)
+            candidates = self.rank_subtitle_translations(
+                translations,
+                lang_type=primary_lang,
+                author_pattern=author_pattern,
+            )
+            if author_pattern:
+                pat = author_pattern.lower().strip()
+                matched = [
+                    t
+                    for t in candidates
+                    if pat in f"{t.authors_summary or ''} {' '.join(t.authors_list or [])}".lower()
+                ]
+                if not matched:
+                    avail_authors = sorted(
+                        {t.authors_summary for t in candidates if t.authors_summary}
+                    )
+                    raise ValueError(
+                        f"No {primary_lang} subtitles matching author '{author_pattern}' on "
+                        f"ep {episode_number} of series {series_id}. Available: {avail_authors}"
+                    )
+                candidates = matched
             resolved_primary = await self.ensure_first_available(
                 candidates,
                 anilist_id=anilist_id,
@@ -528,6 +550,50 @@ class SubtitleEngine:
             start = max(0, offset)
             end = min(total, start + max(1, min(limit, 250)))
 
+        window_lines = working_lines[start:end]
+        window_meta = {
+            "start_line": start,
+            "end_line": end,
+            "total_lines": total,
+            "has_more": end < total,
+            "next_offset": end if end < total else None,
+        }
+        sec_meta = (
+            {
+                "translation_id": sec_doc["translation_id"],
+                "lang": sec_doc["lang"],
+                "quality_type": sec_doc.get("quality_type"),
+                "authors": sec_doc.get("authors"),
+                "timing_matched": sec_doc.get("quality_type") == primary_tr.quality_type,
+            }
+            if sec_doc
+            else None
+        )
+
+        if output_format == "compact":
+            formatted: list[str] = []
+            for row in window_lines:
+                sec_txt = row.get("secondary_text")
+                line_s = f"{row['timestamp']} [{row['line_index']}] {row['text']}"
+                if sec_txt:
+                    line_s = f"{line_s} || {sec_txt}"
+                formatted.append(line_s)
+            return {
+                "series_id": series_id,
+                "anilist_id": anilist_id,
+                "episode_number": episode_number,
+                "episode_id": int(ep.id),
+                "primary": {
+                    "translation_id": int(primary_tr.id),
+                    "lang": primary_tr.type,
+                    "quality_type": primary_tr.quality_type,
+                    "authors": primary_tr.authors_summary,
+                },
+                "secondary": sec_meta,
+                "window": window_meta,
+                "lines_text": "\n".join(formatted),
+            }
+
         return {
             "series_id": series_id,
             "anilist_id": anilist_id,
@@ -542,25 +608,9 @@ class SubtitleEngine:
                 "vtt_url": self.a365.public_subtitle_url(int(primary_tr.id), "vtt"),
                 "raw_path": doc.get("raw_path"),
             },
-            "secondary": (
-                {
-                    "translation_id": sec_doc["translation_id"],
-                    "lang": sec_doc["lang"],
-                    "quality_type": sec_doc.get("quality_type"),
-                    "authors": sec_doc.get("authors"),
-                    "timing_matched": sec_doc.get("quality_type") == primary_tr.quality_type,
-                }
-                if sec_doc
-                else None
-            ),
-            "window": {
-                "start_line": start,
-                "end_line": end,
-                "total_lines": total,
-                "has_more": end < total,
-                "next_offset": end if end < total else None,
-            },
-            "lines": working_lines[start:end],
+            "secondary": sec_meta,
+            "window": window_meta,
+            "lines": window_lines,
         }
 
     # ----- AniSkip OP/ED Chapters -----

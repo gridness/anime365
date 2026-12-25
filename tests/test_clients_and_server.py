@@ -131,7 +131,7 @@ async def test_anime365_client_public_subs_never_leak_token_and_upsert_handles_4
 
 
 @pytest.mark.asyncio
-async def test_fastmcp_server_registers_all_19_tools_and_executes_locally(tmp_path: Path) -> None:
+async def test_fastmcp_server_registers_all_20_tools_and_executes_locally(tmp_path: Path) -> None:
     settings = Settings(
         data_dir=tmp_path,
         use_keyring=False,
@@ -166,12 +166,17 @@ async def test_fastmcp_server_registers_all_19_tools_and_executes_locally(tmp_pa
                 "analyze_immersion_difficulty",
                 "mine_anki_card",
                 "resolve_stream_or_play",
+                "extract_audio_clip",
             }
             assert names == expected
 
             # Verify local tools run cleanly end-to-end through FastMCP.
             st = await client.call_tool("status", {})
             assert "anime365" in st.data and "anilist" in st.data
+            assert "recent_sync_events" not in st.data
+
+            st_audit = await client.call_tool("status", {"include_audit": True})
+            assert "recent_sync_events" in st_audit.data
 
             saved = await client.call_tool(
                 "manage_studio_preferences",
@@ -191,6 +196,7 @@ async def test_fastmcp_server_registers_all_19_tools_and_executes_locally(tmp_pa
 
             quotes = await client.call_tool("search_quotes", {"query": "nonexistent"})
             assert quotes.data["total"] == 0
+            assert "series" in quotes.data and "translations" in quotes.data
 
             # Invalid studio pref scope is rejected cleanly.
             with pytest.raises(Exception, match="Invalid scope"):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections import Counter
 from typing import Annotated, Any, Literal
 
 from anime365.errors import Anime365Error, Anime365NetworkError
@@ -24,47 +25,33 @@ from anime365_mcp.anime365_client import parse_main_episode_int
 from anime365_mcp.config import inspect_jwt_expiry
 from anime365_mcp.runtime import AppContext
 from anime365_mcp.subtitles import format_ms
-from anime365_mcp.sync_engine import ConflictPolicy, _status_equivalent, al_score_to_a365
+from anime365_mcp.sync_engine import (
+    ConflictPolicy,
+    _status_equivalent,
+    al_score_to_a365,
+    format_sync_result,
+)
+from anime365_mcp.watchability import _author_matches
 
 _STUDIO_SCOPE_RE = re.compile(r"^(?:global|(?:al|a365):\d+)$")
 
 INSTRUCTIONS = """\
-Unified MCP server combining AniList (metadata, watchlists, relations, schedules, stats)
-with Anime365 / Smotret-Anime (Russian/English/Japanese fansubs & dubs, Blu-ray quality
-availability, public .ass/.vtt subtitles, late-2026 Personal List REST API, and playback).
+Unified AniList + Anime365 (Smotret-Anime) MCP server: catalog search, watchlists, 2-way sync,
+dub/fansub/BD availability, public .ass/.vtt subtitles, FTS5 quote search, Anki mining, playback.
 
-Recommended workflow:
-1. Call `status` first if unsure about auth, tokens, or local catalog index readiness.
-   Call `refresh_catalog_index` once (fast ~30-request incremental mirror) to make all
-   AniList <-> Anime365 ID joins instant O(1) in local SQLite.
-2. Discovery & triage:
-   - `search_anime` finds titles across AniList and/or Anime365 with unified IDs.
-   - `get_anime` returns full metadata, relations, release coverage, and your list state.
-   - `get_episode_releases` lists every dub/sub studio, BD/TV quality, and AniSkip OP/ED.
-   - `find_watchable` answers "what from my AniList Planning/Watching is watchable right now
-     in my preferred dub/sub/BD quality?".
-   - `release_radar` shows 3-stage ongoing status (JP Aired -> RAW/EN -> Preferred Studio),
-     empirical studio release delay ETAs, recent drops, and BD upgrades.
-   - `audit_franchise` finds released sequels/movies/OVAs of shows you liked that you forgot
-     to add to your list.
-3. Lists & bidirectional sync:
-   - `get_my_lists` reads AniList, Anime365 My List, `/api/me/watch-next`, or a merged diff.
-   - `update_watch_progress` atomically updates progress, status, score (0..100), or notes
-     on BOTH AniList and Anime365 (preserving AniList REPEATING & sub-10 scores).
-   - `sync_lists` performs 3-way merge sync between Anime365 and AniList (preview with
-     `dry_run=True` first when resolving conflicts).
-   - `manage_studio_preferences` stores per-show or global dub/fansub/BD preferences.
-4. Subtitles, quotes & language immersion (100% public on Anime365, zero subscription needed):
-   - `get_episode_subtitles` fetches cleaned dialogue (`subJa`/`subEn`/`subRu`), optionally
-     aligned as dual subtitles (`primary_lang` + `secondary_lang`), windowed by timestamp/line.
-   - `index_subtitles` caches subtitles for shows or your AniList lists into local SQLite FTS5.
-   - `search_quotes` searches indexed dialogue offline across your watched anime.
-   - `analyze_immersion_difficulty` scores episode difficulty or ranks your AniList Planning
-     backlog against your local Anki known words (i+1 sweet spot).
-   - `mine_anki_card` creates an Anki sentence-mining card via AnkiConnect.
-5. Playback:
-   - `resolve_stream_or_play` returns watch URLs, public subs, AniSkip chapters, premium
-     stream URLs (preserving multipart segment order), and can launch IINA/mpv/browser.
+Routing & efficiency rules:
+- Do NOT call `status` preemptively; call only on auth errors or if `catalog_index.indexed == 0`.
+- Watch links: use `watch_url` from `get_anime` or `get_episode_releases`; do NOT call
+  `resolve_stream_or_play` unless launching IINA/mpv/browser or explicitly needing direct streams.
+- List diffs: use `get_my_lists(source="merged", summary_by_category=True)` or
+  `only_out_of_sync=True` instead of paging all entries.
+- Sync: preview with `sync_lists(dry_run=True)` (compact by default); use `update_watch_progress`
+  for single titles or split entries.
+- Subtitles & quotes (100% public, zero sub needed): `get_episode_subtitles` (compact by default),
+  `index_subtitles` (supports `author_pattern`, `all_translations=True`, `episode_start`),
+  `search_quotes` (offline FTS5). For spoken JP/EN verification use `extract_audio_clip`.
+- Triage & immersion: `find_watchable`, `release_radar`, `audit_franchise`,
+  `analyze_immersion_difficulty`, `mine_anki_card`, `manage_studio_preferences`.
 """
 
 
@@ -74,6 +61,43 @@ def _wrap_error(exc: Exception) -> ToolError:
     ):
         return ToolError(str(exc))
     return ToolError(f"{type(exc).__name__}: {exc}")
+
+
+def _fmt_al_brief(al: dict[str, Any]) -> str:
+    return f"{al.get('status')} {al.get('progress') or 0}ep ★{al.get('score_raw') or 0}"
+
+
+def _fmt_a365_brief(a3: dict[str, Any]) -> str:
+    return f"{a3.get('status')} {a3.get('episodes') or 0}ep ★{a3.get('score') or 0}"
+
+
+def _compact_merged_line(item: dict[str, Any]) -> str:
+    aid = item.get("anilist_id")
+    sid = item.get("series_id")
+    title = item.get("title") or str(aid or sid)
+    al = item.get("anilist")
+    a3 = item.get("anime365")
+    if al and a3:
+        return (
+            f"[al:{aid}/s:{sid}] {title} | AL: {_fmt_al_brief(al)} vs A365: {_fmt_a365_brief(a3)}"
+        )
+    if al:
+        return f"[al:{aid}/s:{sid}] {title} | {_fmt_al_brief(al)}"
+    return f"[s:{sid}] {title} | {_fmt_a365_brief(a3 or {})}"
+
+
+def _best_watch_urls_by_type(per_ep_trs: list[dict[str, Any]]) -> dict[str, str]:
+    best: dict[str, tuple[tuple[int, int], str]] = {}
+    for tr in per_ep_trs:
+        url = tr.get("url")
+        t_type = tr.get("type")
+        if not url or not t_type:
+            continue
+        rank = (1 if tr.get("quality_type") == "bd" else 0, int(tr.get("height") or 0))
+        prev = best.get(t_type)
+        if prev is None or rank > prev[0]:
+            best[t_type] = (rank, str(url))
+    return {k: v[1] for k, v in sorted(best.items())}
 
 
 def create_server(ctx: AppContext | None = None) -> FastMCP:
@@ -90,11 +114,14 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
     # =========================================================================
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
-    async def status() -> dict[str, Any]:
-        """Inspect AniList & Anime365 authentication, token expiry, rate limits, and SQLite cache.
+    async def status(
+        include_audit: Annotated[
+            bool, Field(description="Include recent sync_audit rows (default: False).")
+        ] = False,
+    ) -> dict[str, Any]:
+        """Inspect AniList & Anime365 auth, token expiry, rate limits, and SQLite cache.
 
-        Use this first when troubleshooting auth/sync issues or checking whether the local
-        Anime365 catalog index and subtitle FTS5 corpus are populated.
+        Call only when troubleshooting auth/sync failures or checking empty cache state.
         """
         try:
             await app.ensure_ready()
@@ -138,38 +165,28 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                     a365_info["user_error"] = str(exc)
 
             cache_stats = await app.store.get_stats()
-            recent_sync = await app.store.get_recent_sync_audit(limit=5)
-            return {
+            result: dict[str, Any] = {
                 "version": __version__,
                 "anilist": al_info,
                 "anime365": a365_info,
                 "cache": cache_stats,
-                "recent_sync_events": recent_sync,
             }
+            if include_audit:
+                result["recent_sync_events"] = await app.store.get_recent_sync_audit(limit=5)
+            return result
         except Exception as exc:
             raise _wrap_error(exc) from exc
 
     @mcp.tool(annotations={"readOnlyHint": False, "idempotentHint": True, "openWorldHint": True})
     async def refresh_catalog_index(
         force_full: Annotated[
-            bool,
-            Field(description="Re-scan Anime365 catalog from ID 0 instead of incremental afterId."),
+            bool, Field(description="Re-scan from ID 0 instead of incremental afterId.")
         ] = False,
         include_fribb: Annotated[
-            bool,
-            Field(
-                description=(
-                    "Also refresh Fribb/anime-lists (TVDB/TMDB/AniDB/MAL/AniList mapping)."
-                )
-            ),
+            bool, Field(description="Also refresh Fribb cross-DB ID map (weekly TTL).")
         ] = True,
     ) -> dict[str, Any]:
-        """Incrementally mirror Anime365's series ID map into local SQLite for O(1) AniList joins.
-
-        Needed because Anime365 returns `anilistId` in JSON (92-99% coverage) but silently
-        ignores `?anilistId=` as a query filter. First full sync takes ~30 lightweight calls;
-        subsequent incremental refreshes take 1 call.
-        """
+        """Incrementally mirror Anime365 series IDs into local SQLite for O(1) AniList joins."""
         try:
             await app.ensure_ready()
             catalog = await app.resolver.sync_catalog_index(force_full=force_full)
@@ -188,49 +205,47 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def search_anime(
-        query: Annotated[
-            str | None,
-            Field(description="Title query (English, Romaji, Russian, or Japanese)."),
-        ] = None,
+        query: Annotated[str | None, Field(description="Title (EN/Romaji/RU/JP).")] = None,
         source: Annotated[
             Literal["both", "anilist", "anime365"],
-            Field(description="Where to search (default: both)."),
+            Field(description="Search source (default: both)."),
         ] = "both",
         season: Annotated[
             Literal["WINTER", "SPRING", "SUMMER", "FALL", "AUTUMN"] | None,
-            Field(description="Optional anime season filter."),
+            Field(description="Season filter."),
         ] = None,
-        year: Annotated[int | None, Field(description="Optional release year (e.g. 2026).")] = None,
+        year: Annotated[int | None, Field(description="Release year.")] = None,
         media_status: Annotated[
             Literal["RELEASING", "FINISHED", "NOT_YET_RELEASED", "CANCELLED", "HIATUS"] | None,
-            Field(description="Optional AniList airing status filter."),
+            Field(description="Airing status filter."),
         ] = None,
         media_format: Annotated[
             Literal["TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA", "MUSIC"] | None,
-            Field(description="Optional format filter."),
+            Field(description="Format filter."),
         ] = None,
-        genres: Annotated[
-            list[str] | None,
-            Field(description="Optional AniList genres (e.g. ['Sci-Fi', 'Thriller'])."),
-        ] = None,
-        tags: Annotated[
-            list[str] | None,
-            Field(description="Optional AniList tags (e.g. ['Cyberpunk', 'Time Manipulation'])."),
-        ] = None,
+        genres: Annotated[list[str] | None, Field(description="AniList genres.")] = None,
+        tags: Annotated[list[str] | None, Field(description="AniList tags.")] = None,
         min_score: Annotated[
-            int | None, Field(ge=0, le=100, description="Minimum AniList averageScore (0-100).")
+            int | None, Field(ge=0, le=100, description="Min AniList score (0-100).")
         ] = None,
-        page: Annotated[int, Field(ge=1, description="Result page (1-based).")] = 1,
-        limit: Annotated[int, Field(ge=1, le=50, description="Results per source (1-50).")] = 15,
+        page: Annotated[int, Field(ge=1, description="Page (1-based).")] = 1,
+        limit: Annotated[int, Field(ge=1, le=50, description="Max results per source.")] = 15,
     ) -> dict[str, Any]:
-        """Search anime across AniList and/or Anime365 with unified cross-platform IDs.
+        """Search AniList and/or Anime365 with unified IDs, your AniList status, and catalog stats.
 
-        Use `get_anime` next to inspect full metadata, episodes, and release coverage for a
-        chosen title. For filtering YOUR OWN backlog by dub/BD readiness, use `find_watchable`.
+        Use `get_anime` next for full metadata & episode links; `find_watchable` for backlog triage.
         """
         try:
             await app.ensure_ready()
-            out: dict[str, Any] = {"source": source, "page": page}
+            stats = await app.store.get_stats()
+            out: dict[str, Any] = {
+                "source": source,
+                "page": page,
+                "catalog_index": {
+                    "indexed": stats["counts"]["series_index"],
+                    "max_series_id": int(stats["meta"].get("catalog_last_after_id") or 0),
+                },
+            }
 
             if source in {"both", "anilist"}:
                 al_res = await app.anilist.search_media(
@@ -253,24 +268,30 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                 for m in al_media:
                     aid = int(m["id"])
                     r = resolved_map.get(aid)
-                    al_items.append(
-                        {
-                            "anilist_id": aid,
-                            "mal_id": m.get("idMal"),
-                            "series_id": r.series_id if r else None,
-                            "title_romaji": (m.get("title") or {}).get("romaji"),
-                            "title_en": (m.get("title") or {}).get("english"),
-                            "format": m.get("format"),
-                            "status": m.get("status"),
-                            "episodes": m.get("episodes"),
-                            "season": m.get("season"),
-                            "year": m.get("seasonYear"),
-                            "average_score": m.get("averageScore"),
-                            "genres": m.get("genres"),
-                            "next_airing": m.get("nextAiringEpisode"),
-                            "site_url": m.get("siteUrl"),
+                    item: dict[str, Any] = {
+                        "anilist_id": aid,
+                        "mal_id": m.get("idMal"),
+                        "series_id": r.series_id if r else None,
+                        "title_romaji": (m.get("title") or {}).get("romaji"),
+                        "title_en": (m.get("title") or {}).get("english"),
+                        "format": m.get("format"),
+                        "status": m.get("status"),
+                        "episodes": m.get("episodes"),
+                        "season": m.get("season"),
+                        "year": m.get("seasonYear"),
+                        "average_score": m.get("averageScore"),
+                        "genres": m.get("genres"),
+                        "next_airing": m.get("nextAiringEpisode"),
+                        "site_url": m.get("siteUrl"),
+                    }
+                    mle = m.get("mediaListEntry")
+                    if mle:
+                        item["my_list"] = {
+                            "status": mle.get("status"),
+                            "progress": mle.get("progress"),
+                            "score_raw": mle.get("score"),
                         }
-                    )
+                    al_items.append(item)
                 out["anilist"] = {
                     "has_next_page": al_res["has_next_page"],
                     "count": len(al_items),
@@ -319,8 +340,7 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                 a365_block: dict[str, Any] = {"count": len(a365_items), "items": a365_items}
                 if season and year is None:
                     a365_block["note"] = (
-                        "Anime365 requires `year` alongside `season` for season filtering; "
-                        "season filter was skipped for Anime365."
+                        "Anime365 requires `year` alongside `season`; season filter skipped."
                     )
                 out["anime365"] = a365_block
 
@@ -330,26 +350,21 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def get_anime(
-        anilist_id: Annotated[int | None, Field(description="AniList media ID.")] = None,
+        anilist_id: Annotated[int | None, Field(description="AniList ID.")] = None,
         series_id: Annotated[int | None, Field(description="Anime365 series ID.")] = None,
-        mal_id: Annotated[int | None, Field(description="MyAnimeList ID.")] = None,
-        query: Annotated[str | None, Field(description="Title query if IDs are unknown.")] = None,
+        mal_id: Annotated[int | None, Field(description="MAL ID.")] = None,
+        query: Annotated[str | None, Field(description="Title query.")] = None,
         include_spoilers: Annotated[
-            bool, Field(description="Include spoiler-flagged AniList tags (default: False).")
+            bool, Field(description="Include spoiler tags (default: False).")
         ] = False,
         include_release_matrix: Annotated[
-            bool,
-            Field(
-                description="Include cached Anime365 dub/sub/BD coverage summary across episodes."
-            ),
+            bool, Field(description="Include Anime365 release coverage & direct watch URLs.")
         ] = True,
     ) -> dict[str, Any]:
-        """Get a unified deep profile for one anime from both AniList and Anime365.
+        """Unified AniList + Anime365 profile: metadata, list state, release matrix, watch URLs.
 
-        Accepts any identifier (`anilist_id`, `series_id`, `mal_id`, or `query`). Returns
-        AniList metadata/tags/relations/recommendations/schedule, Anime365 episodes & release
-        matrix, both personal list states (when authenticated), and saved studio preference.
-        For per-episode translation IDs and AniSkip chapters, call `get_episode_releases`.
+        Includes direct per-type `watch_urls` on short OVAs/movies (<=4 eps) and ep 1 / next ep.
+        For all studios & AniSkip chapters of one episode, call `get_episode_releases`.
         """
         try:
             await app.ensure_ready()
@@ -360,10 +375,14 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                 raise ValueError("Could not resolve anime from the provided identifier or query.")
 
             result: dict[str, Any] = {"ids": resolved.to_dict()}
+            my_progress = 0
 
             if resolved.anilist_id:
                 media = await app.anilist.get_media_details(media_id=resolved.anilist_id)
                 if media:
+                    mle = media.get("mediaListEntry")
+                    if mle and mle.get("progress"):
+                        my_progress = int(mle["progress"])
                     tags = [
                         {"name": t["name"], "rank": t["rank"], "spoiler": t["isMediaSpoiler"]}
                         for t in (media.get("tags") or [])
@@ -414,7 +433,7 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                         "tags": tags[:20],
                         "description": (media.get("description") or "")[:900],
                         "next_airing": media.get("nextAiringEpisode"),
-                        "my_list_entry": media.get("mediaListEntry"),
+                        "my_list_entry": mle,
                         "relations": relations,
                         "recommendations": recs,
                         "site_url": media.get("siteUrl"),
@@ -446,6 +465,17 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                     "episodes_truncated": len(main_eps) > 50,
                     "url": series.url,
                 }
+                if app.a365.has_token:
+                    try:
+                        entry = await app.a365.get_my_anime_list_entry(resolved.series_id)
+                        if entry:
+                            a365_block["my_list_entry"] = entry.model_dump(mode="json")
+                            if my_progress == 0 and entry.episodes:
+                                my_progress = int(entry.episodes)
+                        else:
+                            a365_block["my_list_entry"] = None
+                    except Exception:
+                        pass
                 if include_release_matrix:
                     matrix = await app.watchability.get_series_release_matrix(
                         resolved.series_id, series=series
@@ -456,14 +486,15 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                         "coverage_by_type": matrix.get("coverage_by_type"),
                         "top_studios": (matrix.get("top_studios") or [])[:12],
                     }
-                if app.a365.has_token:
-                    try:
-                        entry = await app.a365.get_my_anime_list_entry(resolved.series_id)
-                        a365_block["my_list_entry"] = (
-                            entry.model_dump(mode="json") if entry else None
-                        )
-                    except Exception:
-                        pass
+                    per_ep = matrix.get("per_episode") or {}
+                    attach_all = len(main_eps) <= 4
+                    highlight_eps = {1, my_progress + 1}
+                    for ep_row in a365_block["episodes"]:
+                        ep_n = ep_row["episode_number"]
+                        if attach_all or ep_n in highlight_eps:
+                            urls = _best_watch_urls_by_type(per_ep.get(str(ep_n)) or [])
+                            if urls:
+                                ep_row["watch_urls"] = urls
                 result["anime365"] = a365_block
 
             result["studio_preference"] = await app.store.resolve_studio_pref(
@@ -475,34 +506,38 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def get_episode_releases(
-        episode_number: Annotated[int, Field(ge=1, description="Main episode number (1-based).")],
-        anilist_id: Annotated[int | None, Field(description="AniList media ID.")] = None,
+        episode_number: Annotated[int, Field(ge=1, description="1-based episode number.")],
+        anilist_id: Annotated[int | None, Field(description="AniList ID.")] = None,
         series_id: Annotated[int | None, Field(description="Anime365 series ID.")] = None,
-        mal_id: Annotated[int | None, Field(description="MyAnimeList ID.")] = None,
-        query: Annotated[str | None, Field(description="Title query if IDs are unknown.")] = None,
+        mal_id: Annotated[int | None, Field(description="MAL ID.")] = None,
+        query: Annotated[str | None, Field(description="Title query.")] = None,
         translation_type: Annotated[
             Literal["voiceRu", "subRu", "subEn", "subJa", "voiceEn", "voiceUk", "subUk", "raw"]
             | None,
-            Field(description="Optional translation type filter."),
+            Field(description="Type filter."),
         ] = None,
         quality_type: Annotated[
             Literal["bd", "tv", "dvd"] | None,
-            Field(description="Optional release source filter (`bd`, `tv`, `dvd`)."),
+            Field(description="Quality filter."),
         ] = None,
         author_pattern: Annotated[
-            str | None,
-            Field(
-                description="Optional fuzzy studio/fansub filter (e.g. 'StudioBand', 'YakuSub')."
-            ),
+            str | None, Field(description="Fuzzy studio/fansub filter.")
         ] = None,
         include_aniskip: Annotated[
-            bool, Field(description="Fetch OP/ED/recap timestamps from AniSkip v2.")
+            bool, Field(description="Include AniSkip OP/ED timestamps.")
         ] = True,
+        compact: Annotated[
+            bool,
+            Field(description="Slim output capped per group (default: True); False for full JSON."),
+        ] = True,
+        max_per_type: Annotated[
+            int | None, Field(ge=1, le=100, description="Optional max releases per type group.")
+        ] = None,
     ) -> dict[str, Any]:
-        """List all translations (dubs, fansubs, subJa, BD/TV, resolutions) for one episode.
+        """List translations (dubs/subs/raw, BD/TV, studios, watch_url) & AniSkip for one episode.
 
-        Also returns public `.ass`/`.vtt` download links and AniSkip OP/ED timestamps.
-        Use `get_episode_subtitles` to read dialogue text, or `resolve_stream_or_play` to play.
+        Already returns `watch_url`; do not call `resolve_stream_or_play` just to get links.
+        Use `get_episode_subtitles` for dialogue text or `resolve_stream_or_play` to launch player.
         """
         try:
             await app.ensure_ready()
@@ -520,6 +555,8 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                 quality_type=quality_type,
                 author_pattern=author_pattern,
                 include_aniskip=include_aniskip,
+                compact=compact,
+                max_per_type=max_per_type,
             )
         except Exception as exc:
             raise _wrap_error(exc) from exc
@@ -532,35 +569,35 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
     async def get_my_lists(
         source: Annotated[
             Literal["merged", "anilist", "anime365", "watch_next"],
-            Field(
-                description=(
-                    "`merged`: side-by-side diff of AniList & Anime365; "
-                    "`anilist`: AniList lists; `anime365`: Anime365 /api/me/anime-list; "
-                    "`watch_next`: Anime365 /api/me/watch-next queue."
-                )
-            ),
+            Field(description="`merged` diff, `anilist`, `anime365`, or `watch_next` queue."),
         ] = "merged",
         status_filter: Annotated[
             Literal["CURRENT", "PLANNING", "COMPLETED", "PAUSED", "DROPPED", "REPEATING"] | None,
-            Field(description="Optional status filter (AniList naming; mapped for Anime365)."),
+            Field(description="AniList-style status filter."),
         ] = None,
-        custom_list: Annotated[
-            str | None, Field(description="Optional AniList custom list name filter.")
+        custom_list: Annotated[str | None, Field(description="AniList custom list filter.")] = None,
+        query: Annotated[str | None, Field(description="Title substring filter.")] = None,
+        only_out_of_sync: Annotated[
+            bool, Field(description="For `merged`: return only mismatched entries.")
+        ] = False,
+        diff_kind: Annotated[
+            Literal["both_diff", "only_anilist", "only_anime365", "split"] | None,
+            Field(description="For `merged`: filter by diff category."),
         ] = None,
-        query: Annotated[
-            str | None, Field(description="Optional case-insensitive title substring filter.")
-        ] = None,
+        summary_by_category: Annotated[
+            bool,
+            Field(description="For `merged`: return compact categorized diff summary in one call."),
+        ] = False,
         anilist_username: Annotated[
-            str | None,
-            Field(description="Optional public AniList username (overrides configured user)."),
+            str | None, Field(description="Public AniList username override.")
         ] = None,
         offset: Annotated[int, Field(ge=0, description="Pagination offset.")] = 0,
-        limit: Annotated[int, Field(ge=1, le=200, description="Max items returned (1-200).")] = 50,
+        limit: Annotated[int, Field(ge=1, le=200, description="Max items (1-200).")] = 50,
     ) -> dict[str, Any]:
-        """Read your AniList watchlists, Anime365 My List, Watch Next queue, or merged diff.
+        """Read AniList, Anime365 My List, Watch Next, or a merged diff.
 
-        To filter your lists by actual dub/fansub/BD availability on Anime365, use `find_watchable`.
-        To reconcile differences between AniList and Anime365, use `sync_lists`.
+        For library diff questions, set `source="merged", summary_by_category=True` (or
+        `only_out_of_sync=True`) to avoid paging in-sync items. Use `sync_lists` to reconcile.
         """
         try:
             await app.ensure_ready()
@@ -677,6 +714,11 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
             res_map = await app.resolver.resolve_many_anilist(
                 [(r["anilist_id"], r["mal_id"]) for r in al_rows]
             )
+            sid_counts = Counter(
+                res.series_id
+                for r in al_rows
+                if (res := res_map.get(r["anilist_id"])) and res.series_id
+            )
             seen_series: set[int] = set()
             merged: list[dict[str, Any]] = []
             for r in al_rows:
@@ -685,12 +727,20 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                 a365_e = a365_by_series.get(sid) if sid else None
                 if sid:
                     seen_series.add(sid)
-                in_sync = bool(
-                    a365_e
-                    and int(r["progress"] or 0) == int(a365_e.episodes)
-                    and _status_equivalent(str(r["status"]), a365_e.status)
-                    and al_score_to_a365(r["score_raw"]) == int(a365_e.score)
-                )
+                is_split = bool(sid and sid_counts[sid] > 1)
+                if is_split:
+                    in_sync = False
+                    kind = "split"
+                elif a365_e is None:
+                    in_sync = False
+                    kind = "only_anilist"
+                else:
+                    in_sync = bool(
+                        int(r["progress"] or 0) == int(a365_e.episodes)
+                        and _status_equivalent(str(r["status"]), a365_e.status)
+                        and al_score_to_a365(r["score_raw"]) == int(a365_e.score)
+                    )
+                    kind = "in_sync" if in_sync else "both_diff"
                 merged.append(
                     {
                         "anilist_id": r["anilist_id"],
@@ -711,6 +761,7 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                             else None
                         ),
                         "in_sync": in_sync,
+                        "diff_kind": kind,
                     }
                 )
 
@@ -737,17 +788,61 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                                 "score": a365_e.score,
                             },
                             "in_sync": False,
+                            "diff_kind": "only_anime365",
                         }
                     )
 
-            total = len(merged)
-            page_rows = merged[offset : offset + limit]
+            kind_counts = Counter(m["diff_kind"] for m in merged)
+            out_of_sync_total = len(merged) - kind_counts["in_sync"]
+            summary = {
+                "anilist_total": len(al_rows),
+                "anime365_total": len(a365_all),
+                "merged_total": len(merged),
+                "in_sync": kind_counts["in_sync"],
+                "out_of_sync": out_of_sync_total,
+                "both_diff": kind_counts["both_diff"],
+                "only_anilist": kind_counts["only_anilist"],
+                "only_anime365": kind_counts["only_anime365"],
+                "split": kind_counts["split"],
+            }
+
+            if summary_by_category:
+                cats = (
+                    [diff_kind]
+                    if diff_kind
+                    else ["split", "both_diff", "only_anilist", "only_anime365"]
+                )
+                per_cat_cap = limit if diff_kind else min(limit, 30)
+                categories: dict[str, Any] = {}
+                for cat in cats:
+                    cat_rows = [m for m in merged if m["diff_kind"] == cat]
+                    categories[cat] = {
+                        "total": len(cat_rows),
+                        "returned": min(len(cat_rows), per_cat_cap),
+                        "truncated": max(0, len(cat_rows) - per_cat_cap),
+                        "items": [_compact_merged_line(m) for m in cat_rows[:per_cat_cap]],
+                    }
+                return {
+                    "source": "merged",
+                    "summary": summary,
+                    "categories": categories,
+                }
+
+            filtered = merged
+            if diff_kind:
+                filtered = [m for m in filtered if m["diff_kind"] == diff_kind]
+            elif only_out_of_sync:
+                filtered = [m for m in filtered if not m["in_sync"]]
+
+            total = len(filtered)
+            page_rows = filtered[offset : offset + limit]
             return {
                 "source": "merged",
                 "total": total,
                 "offset": offset,
                 "has_more": offset + len(page_rows) < total,
-                "out_of_sync_count": sum(1 for m in merged if not m["in_sync"]),
+                "out_of_sync_count": out_of_sync_total,
+                "summary": summary,
                 "items": page_rows,
             }
         except Exception as exc:
@@ -762,56 +857,40 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
         }
     )
     async def update_watch_progress(
-        anilist_id: Annotated[int | None, Field(description="AniList media ID.")] = None,
+        anilist_id: Annotated[int | None, Field(description="AniList ID.")] = None,
         series_id: Annotated[int | None, Field(description="Anime365 series ID.")] = None,
-        mal_id: Annotated[int | None, Field(description="MyAnimeList ID.")] = None,
-        query: Annotated[str | None, Field(description="Title query if IDs are unknown.")] = None,
+        mal_id: Annotated[int | None, Field(description="MAL ID.")] = None,
+        query: Annotated[str | None, Field(description="Title query.")] = None,
         status: Annotated[
             str | None,
             Field(
                 description=(
-                    "Status in AniList (`CURRENT`, `PLANNING`, `COMPLETED`, `PAUSED`, "
-                    "`DROPPED`, `REPEATING`) or Anime365 (`watching`, `planned`, `completed`, "
-                    "`on_hold`, `dropped`) vocabulary."
+                    "AniList (CURRENT/PLANNING/COMPLETED/PAUSED/DROPPED/REPEATING) or "
+                    "Anime365 (watching/planned/completed/on_hold/dropped)."
                 )
             ),
         ] = None,
-        progress: Annotated[
-            int | None, Field(ge=0, description="Watched episode count (integer >= 0).")
-        ] = None,
+        progress: Annotated[int | None, Field(ge=0, description="Watched episodes.")] = None,
         score_raw: Annotated[
-            int | None,
-            Field(
-                ge=0,
-                le=100,
-                description=(
-                    "Score on AniList 0-100 scale (mapped to 0-10 on Anime365, e.g. 85 -> 8)."
-                ),
-            ),
+            int | None, Field(ge=0, le=100, description="Score 0-100 (mapped 0-10 on A365).")
         ] = None,
-        notes: Annotated[
-            str | None, Field(description="Personal note / comment synced to both lists.")
-        ] = None,
+        notes: Annotated[str | None, Field(description="Personal note/comment.")] = None,
         repeat: Annotated[int | None, Field(ge=0, description="AniList rewatch count.")] = None,
         priority: Annotated[
-            int | None, Field(ge=0, le=5, description="AniList planning priority (0-5).")
+            int | None, Field(ge=0, le=5, description="AniList priority (0-5).")
         ] = None,
         custom_lists: Annotated[
-            list[str] | None, Field(description="AniList custom list names to assign.")
+            list[str] | None, Field(description="AniList custom lists.")
         ] = None,
-        delete: Annotated[
-            bool, Field(description="Set True to delete the title from the target list(s).")
-        ] = False,
+        delete: Annotated[bool, Field(description="Delete from target list(s).")] = False,
         target: Annotated[
             Literal["both", "anilist", "anime365"],
-            Field(description="Platforms to update (default: both)."),
+            Field(description="Target platform(s)."),
         ] = "both",
     ) -> dict[str, Any]:
-        """Atomically update or remove an anime across BOTH AniList and Anime365.
+        """Atomically update or delete one anime on AniList and/or Anime365.
 
-        Resolves IDs automatically, applies split-entry episode offsets, writes AniList
-        `scoreRaw` (0-100) cleanly without format drift, and updates the 3-way sync baseline.
-        For bulk reconciliation across your entire library, use `sync_lists`.
+        Updates the 3-way sync baseline. For bulk library sync, use `sync_lists`.
         """
         try:
             await app.ensure_ready()
@@ -842,43 +921,27 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
     )
     async def manage_studio_preferences(
         action: Annotated[
-            Literal["list", "get", "set", "delete"],
-            Field(description="Operation to perform on studio/quality preferences."),
+            Literal["list", "get", "set", "delete"], Field(description="Operation.")
         ] = "list",
         scope: Annotated[
-            str,
-            Field(
-                description=(
-                    "'global' for default preference, or 'al:<anilist_id>' / 'a365:<series_id>' "
-                    "for per-series override (e.g. 'al:154587')."
-                )
-            ),
+            str, Field(description="'global', 'al:<anilist_id>', or 'a365:<series_id>'.")
         ] = "global",
         translation_type: Annotated[
             Literal["voiceRu", "subRu", "subEn", "subJa", "voiceEn", "voiceUk", "subUk", "raw"]
             | None,
-            Field(description="Preferred translation type when action='set'."),
+            Field(description="Preferred translation type."),
         ] = None,
         author_pattern: Annotated[
-            str | None,
-            Field(
-                description="Preferred studio/fansub name substring (e.g. 'StudioBand', 'YakuSub')."
-            ),
+            str | None, Field(description="Preferred studio/fansub substring.")
         ] = None,
         quality_type: Annotated[
-            Literal["bd", "tv", "dvd"] | None,
-            Field(description="Preferred source quality (`bd`, `tv`, `dvd`)."),
+            Literal["bd", "tv", "dvd"] | None, Field(description="Preferred quality.")
         ] = None,
         min_height: Annotated[
-            int | None,
-            Field(ge=360, le=2160, description="Minimum vertical resolution (e.g. 1080)."),
+            int | None, Field(ge=360, le=2160, description="Min height (e.g. 1080).")
         ] = None,
     ) -> dict[str, Any]:
-        """Manage global and per-series dub/fansub/BD preferences in local SQLite.
-
-        Preferences stored here automatically guide `find_watchable`, `release_radar`, and
-        `resolve_stream_or_play`.
-        """
+        """Store global or per-series dub/fansub/BD preferences in SQLite."""
         try:
             await app.ensure_ready()
             if action == "list":
@@ -912,37 +975,34 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
         }
     )
     async def sync_lists(
-        dry_run: Annotated[
-            bool,
-            Field(description=("Preview planned sync operations & conflicts without writing.")),
-        ] = True,
+        dry_run: Annotated[bool, Field(description="Preview without writing.")] = True,
         conflict_policy: Annotated[
             ConflictPolicy,
-            Field(
-                description=(
-                    "How to resolve entries modified on both sides: "
-                    "`higher_progress` (default), `anilist_wins`, `anime365_wins`, or `manual`."
-                )
-            ),
+            Field(description="`higher_progress`, `anilist_wins`, `anime365_wins`, or `manual`."),
         ] = "higher_progress",
         direction: Annotated[
             Literal["both", "anilist_to_a365", "a365_to_anilist"],
-            Field(description="Sync direction (default: both)."),
+            Field(description="Sync direction."),
         ] = "both",
+        include_actions: Annotated[
+            Literal["none", "compact", "full"],
+            Field(
+                description="`compact` (default, <6KB), `none` (summary only), or `full` raw JSON."
+            ),
+        ] = "compact",
     ) -> dict[str, Any]:
-        """Run 3-way merge bidirectional sync between Anime365 My List and AniList.
+        """3-way merge bidirectional sync between Anime365 My List and AniList.
 
-        Requires both AniList OAuth and Anime365 free access_token (no Anime365 premium
-        subscription needed). Preserves AniList `REPEATING` status and sub-10 scores,
-        never auto-deletes entries missing on one side, and skips ambiguous split entries safely.
+        Preserves REPEATING and sub-10 scores, never auto-deletes, skips split entries.
         """
         try:
             await app.ensure_ready()
-            return await app.sync_engine.sync(
+            res = await app.sync_engine.sync(
                 dry_run=dry_run,
                 conflict_policy=conflict_policy,
                 direction=direction,
             )
+            return format_sync_result(res, include_actions=include_actions)
         except Exception as exc:
             raise _wrap_error(exc) from exc
 
@@ -954,62 +1014,46 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
     async def find_watchable(
         list_status: Annotated[
             Literal["PLANNING", "CURRENT", "PAUSED", "ALL"],
-            Field(description="Which AniList list to filter (default: PLANNING)."),
+            Field(description="AniList list to scan."),
         ] = "PLANNING",
         translation_type: Annotated[
             Literal["voiceRu", "subRu", "subEn", "subJa", "voiceEn", "voiceUk", "subUk", "raw"]
             | None,
-            Field(description="Required translation type (falls back to saved studio preference)."),
+            Field(description="Required type (else saved studio pref)."),
         ] = None,
         author_pattern: Annotated[
-            str | None,
-            Field(description="Required studio/fansub name (fuzzy match, e.g. 'StudioBand')."),
+            str | None, Field(description="Required studio/fansub (fuzzy).")
         ] = None,
         quality_type: Annotated[
-            Literal["bd", "tv", "dvd"] | None,
-            Field(description="Required source quality (e.g. 'bd' for Blu-ray only)."),
+            Literal["bd", "tv", "dvd"] | None, Field(description="Required quality.")
         ] = None,
         min_height: Annotated[
-            int | None, Field(ge=360, le=2160, description="Minimum resolution height (e.g. 1080).")
+            int | None, Field(ge=360, le=2160, description="Min resolution height.")
         ] = None,
         binge_ready: Annotated[
-            bool,
-            Field(
-                description=("If True, only return FINISHED shows where 100% of episodes match.")
-            ),
+            bool, Field(description="Only FINISHED shows with 100% matching episodes.")
         ] = False,
-        genres: Annotated[
-            list[str] | None, Field(description="Required AniList genres (all must match).")
-        ] = None,
+        genres: Annotated[list[str] | None, Field(description="Required AniList genres.")] = None,
         tags: Annotated[
-            list[str] | None,
-            Field(description="Required non-spoiler AniList tags with rank >= 50%."),
+            list[str] | None, Field(description="Required non-spoiler AniList tags (>=50%).")
         ] = None,
         media_format: Annotated[
             Literal["TV", "TV_SHORT", "MOVIE", "SPECIAL", "OVA", "ONA"] | None,
-            Field(description="Optional format filter."),
+            Field(description="Format filter."),
         ] = None,
-        max_episodes: Annotated[
-            int | None, Field(ge=1, description="Maximum episode count (e.g. 13 for 1-cour shows).")
-        ] = None,
+        max_episodes: Annotated[int | None, Field(ge=1, description="Max episodes.")] = None,
         min_score: Annotated[
-            int | None, Field(ge=0, le=100, description="Minimum AniList averageScore (0-100).")
+            int | None, Field(ge=0, le=100, description="Min AniList score (0-100).")
         ] = None,
         anilist_username: Annotated[
-            str | None, Field(description="Optional public AniList username.")
+            str | None, Field(description="Public AniList username override.")
         ] = None,
         max_candidates: Annotated[
-            int,
-            Field(ge=1, le=80, description="Max filtered AniList entries to probe on Anime365."),
+            int, Field(ge=1, le=80, description="Max AniList titles to probe.")
         ] = 35,
-        limit: Annotated[int, Field(ge=1, le=50, description="Max matching shows returned.")] = 20,
+        limit: Annotated[int, Field(ge=1, le=50, description="Max matches returned.")] = 20,
     ) -> dict[str, Any]:
-        """Answer 'what from my AniList backlog is actually watchable right now on Anime365?'.
-
-        Cross-joins your AniList list/tags/scores against real Anime365 episode translation
-        coverage (dub/fansub studio, Blu-ray quality, resolution, and full-cour binge readiness).
-        Zero Anime365 subscription required.
-        """
+        """Filter your AniList backlog by real Anime365 dub/sub/BD readiness (no sub needed)."""
         try:
             await app.ensure_ready()
             return await app.watchability.find_watchable(
@@ -1034,21 +1078,16 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def release_radar(
         anilist_username: Annotated[
-            str | None, Field(description="Optional public AniList username.")
+            str | None, Field(description="Public AniList username override.")
         ] = None,
         check_bd_upgrades: Annotated[
-            bool, Field(description="Also check finished PLANNING/PAUSED shows for Blu-ray drops.")
+            bool, Field(description="Check finished PLANNING/PAUSED shows for Blu-ray drops.")
         ] = True,
         recent_feed_limit: Annotated[
-            int, Field(ge=20, le=200, description="Number of recent Anime365 feed items to scan.")
+            int, Field(ge=20, le=200, description="Recent Anime365 feed items to scan.")
         ] = 120,
     ) -> dict[str, Any]:
-        """3-stage ongoing tracker, studio release delay ETAs, recent drops, and BD radar.
-
-        Tracks every AniList `CURRENT` show across: JP broadcast (`AiringSchedule`) ->
-        RAW/subEn live on Anime365 -> your preferred studio/dub live on Anime365, with
-        empirical median studio lag hours. Zero Anime365 subscription required.
-        """
+        """3-stage ongoing tracker (JP aired -> RAW/EN -> preferred studio), ETAs, and BD radar."""
         try:
             await app.ensure_ready()
             return await app.watchability.release_radar(
@@ -1062,37 +1101,22 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def audit_franchise(
         min_score: Annotated[
-            int,
-            Field(
-                ge=0,
-                le=100,
-                description=(
-                    "Only audit franchises of watched shows rated >= min_score (0 = all)."
-                ),
-            ),
+            int, Field(ge=0, le=100, description="Only audit watched shows rated >= min_score.")
         ] = 70,
         relation_types: Annotated[
             list[Literal["SEQUEL", "PREQUEL", "SIDE_STORY", "SPIN_OFF", "PARENT", "ALTERNATIVE"]]
             | None,
-            Field(
-                description=(
-                    "AniList relation types (default: SEQUEL, SIDE_STORY, PREQUEL, SPIN_OFF)."
-                )
-            ),
+            Field(description="AniList relation types."),
         ] = None,
         check_availability: Annotated[
-            bool, Field(description="Check whether missing installments are already on Anime365.")
+            bool, Field(description="Check Anime365 availability & BD coverage.")
         ] = True,
         anilist_username: Annotated[
-            str | None, Field(description="Optional public AniList username.")
+            str | None, Field(description="Public AniList username override.")
         ] = None,
         limit: Annotated[int, Field(ge=1, le=60, description="Max missing titles returned.")] = 30,
     ) -> dict[str, Any]:
-        """Find released sequels, movies, OVAs, and side stories missing from your AniList.
-
-        Walks AniList `Media.relations` from your COMPLETED/CURRENT anime and checks Anime365
-        for availability/Blu-ray coverage. Zero Anime365 subscription required.
-        """
+        """Find released sequels/movies/OVAs of shows you liked that are missing from AniList."""
         try:
             await app.ensure_ready()
             return await app.watchability.audit_franchise(
@@ -1108,7 +1132,7 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def get_watch_stats(
         anilist_username: Annotated[
-            str | None, Field(description="Optional public AniList username.")
+            str | None, Field(description="Public AniList username override.")
         ] = None,
     ) -> dict[str, Any]:
         """Get AniList watch statistics (genres, tags, studios, score curve, hours)."""
@@ -1163,46 +1187,43 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def get_episode_subtitles(
-        episode_number: Annotated[int, Field(ge=1, description="Main episode number (1-based).")],
-        anilist_id: Annotated[int | None, Field(description="AniList media ID.")] = None,
+        episode_number: Annotated[int, Field(ge=1, description="1-based episode number.")],
+        anilist_id: Annotated[int | None, Field(description="AniList ID.")] = None,
         series_id: Annotated[int | None, Field(description="Anime365 series ID.")] = None,
-        mal_id: Annotated[int | None, Field(description="MyAnimeList ID.")] = None,
-        query: Annotated[str | None, Field(description="Title query if IDs are unknown.")] = None,
+        mal_id: Annotated[int | None, Field(description="MAL ID.")] = None,
+        query: Annotated[str | None, Field(description="Title query.")] = None,
         primary_lang: Annotated[
             Literal["subJa", "subEn", "subRu", "subUk"],
-            Field(description="Primary subtitle track (default: subJa)."),
+            Field(description="Primary subtitle track."),
         ] = "subJa",
         secondary_lang: Annotated[
             Literal["subRu", "subEn", "subJa", "subUk"] | None,
-            Field(
-                description="Optional paired second language aligned by timestamp & BD/TV quality."
-            ),
+            Field(description="Optional paired second language."),
         ] = None,
-        translation_id: Annotated[
-            int | None,
-            Field(description="Explicit translation_id to fetch instead of auto-picking."),
+        translation_id: Annotated[int | None, Field(description="Explicit translation_id.")] = None,
+        author_pattern: Annotated[
+            str | None, Field(description="Studio/group filter (e.g. 'Crunchyroll').")
         ] = None,
         at_time: Annotated[
-            str | None,
-            Field(description="Center window around timestamp (e.g. '14:22' or '01:02:15')."),
+            str | None, Field(description="Center window at timestamp (e.g. '14:22').")
         ] = None,
         around_line: Annotated[
-            int | None, Field(ge=0, description="Center window around a 0-based line_index.")
+            int | None, Field(ge=0, description="Center window at 0-based line_index.")
         ] = None,
         context_lines: Annotated[
-            int,
-            Field(ge=1, le=60, description="Lines before/after when using at_time/around_line."),
+            int, Field(ge=1, le=60, description="Lines before/after anchor.")
         ] = 12,
-        offset: Annotated[int, Field(ge=0, description="Start line offset when paging.")] = 0,
-        limit: Annotated[int, Field(ge=1, le=250, description="Max lines returned per call.")] = 60,
-        include_signs: Annotated[
-            bool, Field(description="Keep ASS sign/OP/ED styles (default: False, dialogue only).")
-        ] = False,
+        offset: Annotated[int, Field(ge=0, description="Paging start line.")] = 0,
+        limit: Annotated[int, Field(ge=1, le=250, description="Max lines returned.")] = 80,
+        include_signs: Annotated[bool, Field(description="Keep ASS sign/OP/ED styles.")] = False,
+        format: Annotated[
+            Literal["compact", "json"],
+            Field(description="`compact` ('mm:ss [idx] text', default) or `json`."),
+        ] = "compact",
     ) -> dict[str, Any]:
         """Download & clean public Anime365 .ass/.vtt dialogue (with optional dual-sub pairing).
 
-        Works with ZERO Anime365 auth or subscription. Automatically caches cleaned lines into
-        local SQLite FTS5 for `search_quotes` and `mine_anki_card`.
+        Zero auth needed; auto-caches into local SQLite FTS5 for `search_quotes`.
         """
         try:
             await app.ensure_ready()
@@ -1218,12 +1239,14 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                 primary_lang=primary_lang,
                 secondary_lang=secondary_lang,
                 translation_id=translation_id,
+                author_pattern=author_pattern,
                 at_time=at_time,
                 around_line=around_line,
                 context_lines=context_lines,
                 offset=offset,
                 limit=limit,
                 include_signs=include_signs,
+                output_format=format,
             )
         except Exception as exc:
             raise _wrap_error(exc) from exc
@@ -1238,40 +1261,35 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
     async def index_subtitles(
         lang: Annotated[
             Literal["subRu", "subEn", "subJa", "subUk"],
-            Field(description="Subtitle language track to index (default: subRu)."),
+            Field(description="Subtitle language track."),
         ] = "subRu",
-        anilist_id: Annotated[
-            int | None, Field(description="Index one specific anime by AniList ID.")
-        ] = None,
-        series_id: Annotated[
-            int | None, Field(description="Index one specific anime by Anime365 series ID.")
-        ] = None,
+        anilist_id: Annotated[int | None, Field(description="Single anime AniList ID.")] = None,
+        series_id: Annotated[int | None, Field(description="Single anime series ID.")] = None,
         from_list_status: Annotated[
             Literal["COMPLETED", "CURRENT", "PLANNING"] | None,
-            Field(
-                description="Or batch-index episodes from your AniList list (politely throttled)."
-            ),
+            Field(description="Batch-index shows from your AniList list."),
         ] = None,
         anilist_username: Annotated[
-            str | None, Field(description="Optional public AniList username.")
+            str | None, Field(description="Public AniList username override.")
         ] = None,
+        episode_start: Annotated[
+            int, Field(ge=1, description="First episode number to index (1-based).")
+        ] = 1,
         episodes_per_series: Annotated[
-            int,
-            Field(
-                ge=1,
-                le=50,
-                description=("Max episodes per series (use 1 for fast Planning difficulty scan)."),
-            ),
+            int, Field(ge=1, le=50, description="Max episodes per series from episode_start.")
         ] = 3,
+        author_pattern: Annotated[
+            str | None, Field(description="Optional studio/group filter (e.g. 'Crunchyroll').")
+        ] = None,
+        all_translations: Annotated[
+            bool,
+            Field(description="Index all downloadable softsubs (up to 5/ep) for one anime."),
+        ] = False,
         max_series: Annotated[
-            int, Field(ge=1, le=40, description="Max series per call when batch-indexing a list.")
+            int, Field(ge=1, le=40, description="Max series in batch mode.")
         ] = 15,
     ) -> dict[str, Any]:
-        """Download and index public Anime365 softsubs into local SQLite FTS5 for offline search.
-
-        Zero Anime365 auth/subscription needed. Politely throttled (~2 req/s) and skips
-        already-indexed translations. Use `search_quotes` or `analyze_immersion_difficulty` next.
-        """
+        """Download and index public Anime365 softsubs into SQLite FTS5 for `search_quotes`."""
         try:
             await app.ensure_ready()
             targets: list[tuple[int, int | None]] = []
@@ -1282,6 +1300,11 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                     raise ValueError("Could not map anime to an Anime365 series_id.")
                 targets.append((res.series_id, res.anilist_id))
             elif from_list_status is not None:
+                if all_translations:
+                    raise ValueError(
+                        "`all_translations=True` is only supported for a single anime "
+                        "(`anilist_id` or `series_id`)."
+                    )
                 entries = await app.anilist.get_user_lists(
                     user_name=anilist_username, status=from_list_status
                 )
@@ -1297,7 +1320,8 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
             else:
                 raise ValueError("Specify `anilist_id`, `series_id`, or `from_list_status`.")
 
-            indexed_count = 0
+            indexed_episodes = 0
+            translations_indexed = 0
             skipped_no_sub = 0
             errors: list[str] = []
 
@@ -1308,6 +1332,7 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                         (ep_num, int(e.id))
                         for e in (series.episodes or [])
                         if (ep_num := parse_main_episode_int(e)) is not None
+                        and ep_num >= episode_start
                     ]
                     main_eps.sort(key=lambda x: x[0])
                     chosen_eps = main_eps[:episodes_per_series]
@@ -1322,16 +1347,53 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                             by_ep.setdefault(int(tr.episode_id), []).append(tr)
                     for ep_num, eid in chosen_eps:
                         candidates = app.subtitles.rank_subtitle_translations(
-                            by_ep.get(eid) or [], lang_type=lang
+                            by_ep.get(eid) or [],
+                            lang_type=lang,
+                            author_pattern=author_pattern,
                         )
-                        hit = await app.subtitles.ensure_first_available(
-                            candidates, anilist_id=aid, episode_int=ep_num
-                        )
-                        if hit is None:
+                        if author_pattern:
+                            candidates = [
+                                t for t in candidates if _author_matches(t, author_pattern)
+                            ]
+                        if not candidates:
                             skipped_no_sub += 1
                             continue
-                        indexed_count += 1
-                        await asyncio.sleep(0.35)
+
+                        if all_translations:
+                            ep_hits = 0
+                            for tr in candidates[:5]:
+                                was_cached = (
+                                    await app.store.get_subtitle_doc(int(tr.id)) is not None
+                                )
+                                try:
+                                    _, lines = await app.subtitles.ensure_indexed(
+                                        tr, anilist_id=aid, episode_int=ep_num
+                                    )
+                                    if lines:
+                                        ep_hits += 1
+                                        translations_indexed += 1
+                                        if not was_cached:
+                                            await asyncio.sleep(0.25)
+                                except Exception:
+                                    continue
+                            if ep_hits:
+                                indexed_episodes += 1
+                            else:
+                                skipped_no_sub += 1
+                        else:
+                            first_cached = (
+                                await app.store.get_subtitle_doc(int(candidates[0].id)) is not None
+                            )
+                            hit = await app.subtitles.ensure_first_available(
+                                candidates, anilist_id=aid, episode_int=ep_num
+                            )
+                            if hit is None:
+                                skipped_no_sub += 1
+                                continue
+                            indexed_episodes += 1
+                            translations_indexed += 1
+                            if not first_cached:
+                                await asyncio.sleep(0.35)
                 except Exception as exc:
                     errors.append(f"series {sid}: {exc}")
 
@@ -1339,7 +1401,8 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
             return {
                 "lang": lang,
                 "series_targeted": len(targets),
-                "episodes_indexed": indexed_count,
+                "episodes_indexed": indexed_episodes,
+                "translations_indexed": translations_indexed,
                 "episodes_without_lang": skipped_no_sub,
                 "errors": errors[:10],
                 "total_fts_docs": stats["counts"]["subtitle_docs"],
@@ -1351,36 +1414,30 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": False})
     async def search_quotes(
         query: Annotated[
-            str,
-            Field(
-                description=("FTS5 query (word, quoted phrase '\"my phrase\"', or prefix 'term*').")
-            ),
+            str, Field(description="FTS5 query (word, '\"phrase\"', or prefix 'term*').")
         ],
         lang: Annotated[
             Literal["subJa", "subEn", "subRu", "subUk"] | None,
-            Field(description="Optional subtitle language filter."),
+            Field(description="Language filter."),
         ] = None,
-        anilist_id: Annotated[
-            int | None, Field(description="Restrict search to one AniList ID.")
-        ] = None,
-        series_id: Annotated[
-            int | None, Field(description="Restrict search to one Anime365 series ID.")
-        ] = None,
+        anilist_id: Annotated[int | None, Field(description="Filter by AniList ID.")] = None,
+        series_id: Annotated[int | None, Field(description="Filter by series ID.")] = None,
         only_completed: Annotated[
-            bool,
-            Field(description="Restrict search strictly to anime in your AniList COMPLETED list."),
+            bool, Field(description="Restrict to AniList COMPLETED list.")
         ] = False,
         anilist_username: Annotated[
-            str | None, Field(description="Optional public AniList username for `only_completed`.")
+            str | None, Field(description="Public AniList username override.")
         ] = None,
         offset: Annotated[int, Field(ge=0, description="Pagination offset.")] = 0,
-        limit: Annotated[int, Field(ge=1, le=100, description="Max matches returned.")] = 25,
+        limit: Annotated[int, Field(ge=1, le=100, description="Max matches.")] = 25,
+        format: Annotated[
+            Literal["compact", "json"],
+            Field(description="`compact` (deduped metadata, default) or `json`."),
+        ] = "compact",
     ) -> dict[str, Any]:
-        """Instant offline SQLite FTS5 full-text search across indexed anime subtitles.
+        """Instant offline SQLite FTS5 search across indexed anime subtitles.
 
-        Run `index_subtitles` or `get_episode_subtitles` first to populate the local corpus.
-        Returns matching lines with exact timestamps, show/episode info, and line_index for
-        `get_episode_subtitles(around_line=...)` or `mine_anki_card`.
+        Run `index_subtitles` or `get_episode_subtitles` first. Use `around_line` next for context.
         """
         try:
             await app.ensure_ready()
@@ -1414,6 +1471,45 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                 limit=limit,
                 offset=offset,
             )
+            if format == "compact":
+                series_map: dict[str, dict[str, Any]] = {}
+                tr_map: dict[str, dict[str, Any]] = {}
+                lines: list[str] = []
+                for m in res["matches"]:
+                    sid_s = str(m["series_id"])
+                    if sid_s not in series_map:
+                        series_map[sid_s] = {
+                            "anilist_id": m.get("anilist_id"),
+                            "title": (
+                                m.get("title_romaji") or m.get("title_en") or m.get("title_ru")
+                            ),
+                        }
+                    tid_s = str(m["translation_id"])
+                    if tid_s not in tr_map:
+                        tr_map[tid_s] = {
+                            "series_id": m["series_id"],
+                            "ep": m.get("episode_int"),
+                            "lang": m.get("lang"),
+                            "q": m.get("quality_type"),
+                            "authors": m.get("authors"),
+                        }
+                    ts = format_ms(int(m["start_ms"]))
+                    ep_lbl = (
+                        f"ep{m['episode_int']}"
+                        if m.get("episode_int") is not None
+                        else f"eid{m['episode_id']}"
+                    )
+                    lines.append(f"tr:{tid_s} {ep_lbl} {ts} [{m['line_index']}] {m['text']}")
+                return {
+                    "total": res["total"],
+                    "offset": res["offset"],
+                    "limit": res["limit"],
+                    "has_more": res["has_more"],
+                    "series": series_map,
+                    "translations": tr_map,
+                    "matches": lines,
+                }
+
             for m in res["matches"]:
                 m["timestamp"] = format_ms(int(m["start_ms"]))
             return res
@@ -1422,54 +1518,29 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
 
     @mcp.tool(annotations={"readOnlyHint": True, "openWorldHint": True})
     async def analyze_immersion_difficulty(
-        lang: Annotated[
-            Literal["subJa", "subEn"],
-            Field(description="Target immersion language (`subJa` or `subEn`)."),
-        ] = "subJa",
-        anilist_id: Annotated[
-            int | None, Field(description="Analyze one specific anime by AniList ID.")
-        ] = None,
-        series_id: Annotated[
-            int | None, Field(description="Analyze one specific anime by Anime365 series ID.")
-        ] = None,
-        episode_number: Annotated[
-            int, Field(ge=1, description="Episode number to sample (default: 1).")
-        ] = 1,
+        lang: Annotated[Literal["subJa", "subEn"], Field(description="Target language.")] = "subJa",
+        anilist_id: Annotated[int | None, Field(description="Single anime AniList ID.")] = None,
+        series_id: Annotated[int | None, Field(description="Single anime series ID.")] = None,
+        episode_number: Annotated[int, Field(ge=1, description="Episode to sample.")] = 1,
         rank_list_status: Annotated[
             Literal["PLANNING", "CURRENT", "PAUSED"] | None,
-            Field(
-                description="Or rank up to `max_series` titles from your AniList list by i+1 ease."
-            ),
+            Field(description="Or rank titles from AniList list by i+1 ease."),
         ] = None,
         anilist_username: Annotated[
-            str | None, Field(description="Optional public AniList username.")
+            str | None, Field(description="Public AniList username override.")
         ] = None,
         use_anki: Annotated[
-            bool,
-            Field(
-                description=(
-                    "Pull known words from local AnkiConnect (http://127.0.0.1:8765) "
-                    "for % known coverage."
-                )
-            ),
+            bool, Field(description="Compare against local AnkiConnect known words.")
         ] = True,
-        anki_deck: Annotated[
-            str | None, Field(description="Optional Anki deck name to read known cards from.")
-        ] = None,
+        anki_deck: Annotated[str | None, Field(description="Anki deck name.")] = None,
         anki_fields: Annotated[
-            list[str] | None,
-            Field(description="Optional Anki field names containing target vocab words."),
+            list[str] | None, Field(description="Anki vocab field names.")
         ] = None,
         max_series: Annotated[
-            int, Field(ge=1, le=25, description="Max backlog titles to evaluate when ranking.")
+            int, Field(ge=1, le=25, description="Max backlog titles to rank.")
         ] = 12,
     ) -> dict[str, Any]:
-        """Measure Japanese/English subtitle difficulty or rank your AniList backlog for Anki i+1.
-
-        Downloads public `.ass`/`.vtt` for Episode 1 (zero subscription needed), computes speech
-        rate (chars/min), unique vocabulary density, and—when local AnkiConnect is open—actual
-        `% known words` and distance from the 92% i+1 comprehension sweet spot.
-        """
+        """Score subtitle difficulty or rank AniList backlog for Anki i+1 (92% known sweet spot)."""
         try:
             await app.ensure_ready()
             anki_connected = False
@@ -1594,40 +1665,24 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
         }
     )
     async def mine_anki_card(
-        translation_id: Annotated[
-            int, Field(description="Primary subtitle translation_id (from get_episode_subtitles).")
-        ],
-        line_index: Annotated[
-            int | None,
-            Field(
-                ge=0, description="0-based line_index from get_episode_subtitles / search_quotes."
-            ),
-        ] = None,
+        translation_id: Annotated[int, Field(description="Primary subtitle translation_id.")],
+        line_index: Annotated[int | None, Field(ge=0, description="0-based line_index.")] = None,
         at_time: Annotated[
-            str | None, Field(description="Alternative to line_index: timestamp like '14:22'.")
+            str | None, Field(description="Timestamp alternative (e.g. '14:22').")
         ] = None,
         secondary_translation_id: Annotated[
-            int | None, Field(description="Optional native-language translation_id for card back.")
+            int | None, Field(description="Secondary translation_id for card back.")
         ] = None,
-        deck_name: Annotated[str, Field(description="Target Anki deck name.")] = "Anime Mining",
-        model_name: Annotated[str, Field(description="Target Anki note type/model.")] = "Basic",
-        front_field: Annotated[
-            str, Field(description="Note field name for sentence front.")
-        ] = "Front",
-        back_field: Annotated[
-            str, Field(description="Note field name for translation/context back.")
-        ] = "Back",
+        deck_name: Annotated[str, Field(description="Anki deck name.")] = "Anime Mining",
+        model_name: Annotated[str, Field(description="Anki note type.")] = "Basic",
+        front_field: Annotated[str, Field(description="Front field name.")] = "Front",
+        back_field: Annotated[str, Field(description="Back field name.")] = "Back",
         tags: Annotated[list[str] | None, Field(description="Extra Anki tags.")] = None,
         include_media: Annotated[
-            bool,
-            Field(
-                description=(
-                    "Extract MP3 audio + frame via ffmpeg (needs ffmpeg + Anime365 premium)."
-                )
-            ),
+            bool, Field(description="Attach MP3 audio + frame via ffmpeg (needs premium).")
         ] = False,
     ) -> dict[str, Any]:
-        """Create an Anki sentence-mining card via local AnkiConnect from an anime subtitle line."""
+        """Create an Anki sentence-mining card via local AnkiConnect from a subtitle line."""
         try:
             await app.ensure_ready()
             return await app.subtitles.mine_anki_card(
@@ -1646,7 +1701,7 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
             raise _wrap_error(exc) from exc
 
     # =========================================================================
-    # 6. STREAM RESOLUTION & SAFE LOCAL PLAYBACK
+    # 6. STREAM RESOLUTION, PLAYBACK & AUDIO CLIP EXTRACTION
     # =========================================================================
 
     @mcp.tool(
@@ -1656,46 +1711,42 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
         }
     )
     async def resolve_stream_or_play(
-        episode_number: Annotated[int, Field(ge=1, description="Main episode number (1-based).")],
-        anilist_id: Annotated[int | None, Field(description="AniList media ID.")] = None,
+        episode_number: Annotated[int, Field(ge=1, description="1-based episode number.")],
+        anilist_id: Annotated[int | None, Field(description="AniList ID.")] = None,
         series_id: Annotated[int | None, Field(description="Anime365 series ID.")] = None,
-        mal_id: Annotated[int | None, Field(description="MyAnimeList ID.")] = None,
-        query: Annotated[str | None, Field(description="Title query if IDs are unknown.")] = None,
-        translation_id: Annotated[
-            int | None, Field(description="Explicit translation_id (overrides auto-selection).")
-        ] = None,
+        mal_id: Annotated[int | None, Field(description="MAL ID.")] = None,
+        query: Annotated[str | None, Field(description="Title query.")] = None,
+        translation_id: Annotated[int | None, Field(description="Explicit translation_id.")] = None,
         translation_type: Annotated[
             Literal["voiceRu", "subRu", "subEn", "subJa", "voiceEn", "voiceUk", "subUk", "raw"]
             | None,
-            Field(description="Optional preferred translation type."),
+            Field(description="Preferred type."),
         ] = None,
-        author_pattern: Annotated[
-            str | None, Field(description="Optional studio/fansub filter.")
-        ] = None,
+        author_pattern: Annotated[str | None, Field(description="Studio/fansub filter.")] = None,
         quality_type: Annotated[
-            Literal["bd", "tv", "dvd"] | None,
-            Field(description="Optional source quality (`bd`/`tv`)."),
+            Literal["bd", "tv", "dvd"] | None, Field(description="Source quality.")
         ] = None,
         secondary_sub_lang: Annotated[
             Literal["subRu", "subEn", "subJa", "subUk"] | None,
-            Field(
-                description=("Attach a second local .ass track for dual-sub playback in IINA/mpv.")
-            ),
+            Field(description="Second .ass track for dual-sub in IINA/mpv."),
         ] = None,
         launch_player: Annotated[
             Literal["none", "iina", "mpv", "browser"],
+            Field(description="`none`, `browser`, `iina`, or `mpv`."),
+        ] = "none",
+        include_streams: Annotated[
+            Literal["none", "best", "all"],
             Field(
                 description=(
-                    "`none`: return watch URL, subtitles, AniSkip & stream info; "
-                    "`browser`: open Anime365 page; `iina`/`mpv`: launch local player with subs."
+                    "`none` (default, omits huge CDN URLs), `best` (top height), or `all`."
                 )
             ),
         ] = "none",
     ) -> dict[str, Any]:
-        """Resolve watch URL, public subs, AniSkip, stream URLs, or launch IINA/mpv/browser.
+        """Launch IINA/mpv/browser with auto-attached subs, or fetch direct stream URLs.
 
-        Automatically applies saved per-series/global studio preferences, preserves multipart
-        `stream[].urls` segment order, and never passes `access_token` to external players.
+        Do NOT call this just for watch URLs (already in `get_anime` / `get_episode_releases`).
+        For short spoken audio clips, use `extract_audio_clip`.
         """
         try:
             await app.ensure_ready()
@@ -1715,6 +1766,67 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                 quality_type=quality_type,
                 secondary_sub_lang=secondary_sub_lang,
                 launch_player=launch_player,
+                include_streams=include_streams,
+            )
+        except Exception as exc:
+            raise _wrap_error(exc) from exc
+
+    @mcp.tool(
+        annotations={
+            "readOnlyHint": False,
+            "openWorldHint": True,
+        }
+    )
+    async def extract_audio_clip(
+        episode_number: Annotated[int, Field(ge=1, description="1-based episode number.")],
+        start_time: Annotated[
+            str, Field(description="Start timestamp (e.g. '12:15', '01:02:10', or seconds).")
+        ],
+        duration_sec: Annotated[
+            float, Field(ge=1.0, le=60.0, description="Clip duration in seconds (1-60).")
+        ] = 12.0,
+        anilist_id: Annotated[int | None, Field(description="AniList ID.")] = None,
+        series_id: Annotated[int | None, Field(description="Anime365 series ID.")] = None,
+        mal_id: Annotated[int | None, Field(description="MAL ID.")] = None,
+        query: Annotated[str | None, Field(description="Title query.")] = None,
+        translation_id: Annotated[int | None, Field(description="Explicit translation_id.")] = None,
+        translation_type: Annotated[
+            Literal["raw", "voiceEn", "voiceRu", "voiceUk", "subJa", "subEn", "subRu", "subUk"]
+            | None,
+            Field(description="Audio source type (default: `raw` Japanese)."),
+        ] = "raw",
+        author_pattern: Annotated[
+            str | None, Field(description="Optional studio/release filter.")
+        ] = None,
+        quality_type: Annotated[
+            Literal["bd", "tv", "dvd"] | None, Field(description="Optional `bd`/`tv` filter.")
+        ] = None,
+        output_path: Annotated[
+            str | None, Field(description="Optional target .mp3 path (else cached clips dir).")
+        ] = None,
+    ) -> dict[str, Any]:
+        """Extract a short local MP3 clip from an episode stream via ffmpeg (needs premium).
+
+        Use to verify spoken Japanese or dubbed lines without dumping stream URLs into context.
+        """
+        try:
+            await app.ensure_ready()
+            resolved = await app.resolver.resolve(
+                anilist_id=anilist_id, series_id=series_id, mal_id=mal_id, query=query
+            )
+            if not resolved.series_id:
+                raise ValueError("Could not map anime to an Anime365 series_id.")
+            return await app.watchability.extract_audio_clip(
+                series_id=resolved.series_id,
+                episode_number=episode_number + resolved.episode_offset,
+                start_time=start_time,
+                duration_sec=duration_sec,
+                anilist_id=resolved.anilist_id,
+                translation_id=translation_id,
+                translation_type=translation_type,
+                author_pattern=author_pattern,
+                quality_type=quality_type,
+                output_path=output_path,
             )
         except Exception as exc:
             raise _wrap_error(exc) from exc

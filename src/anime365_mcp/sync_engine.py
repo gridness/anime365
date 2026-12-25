@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from typing import Any, Literal
 
 from anime365_mcp.anilist_client import AniListClient
@@ -208,6 +209,7 @@ class SyncEngine:
             else:
                 actions.append(outcome)
 
+        actions_by_kind = dict(sorted(Counter(a["kind"] for a in actions).items()))
         return {
             "run_id": run_id,
             "dry_run": dry_run,
@@ -217,6 +219,7 @@ class SyncEngine:
                 "anilist_total": len(al_entries),
                 "anime365_total": len(a365_entries),
                 "applied_or_planned": len(actions),
+                "actions_by_kind": actions_by_kind,
                 "unchanged": unchanged_count,
                 "conflicts": len(conflicts),
                 "unmapped_anilist": len(unmapped_anilist),
@@ -742,3 +745,85 @@ class SyncEngine:
             "anime365": a365_result,
             "errors": errors,
         }
+
+
+def _compact_action_line(action: dict[str, Any]) -> str:
+    kind = action.get("kind", "action")
+    aid = action.get("anilist_id")
+    sid = action.get("series_id")
+    title = action.get("title") or str(aid or sid)
+    if kind == "merge_both":
+        m = action.get("merged") or {}
+        return (
+            f"{kind} [al:{aid}/s:{sid}] {title} -> "
+            f"{m.get('al_status')}/{m.get('a365_status')} "
+            f"{m.get('progress')}ep ★{m.get('a365_score')}"
+        )
+    p = action.get("payload") or {}
+    ep = p.get("episodes") if "episodes" in p else p.get("progress")
+    sc = p.get("score") if "score" in p else p.get("score_raw")
+    return f"{kind} [al:{aid}/s:{sid}] {title} -> {p.get('status')} {ep}ep ★{sc}"
+
+
+def _compact_conflict_line(conflict: dict[str, Any]) -> str:
+    aid = conflict.get("anilist_id")
+    sid = conflict.get("series_id")
+    title = conflict.get("title") or str(aid or sid)
+    al = conflict.get("anilist")
+    a3 = conflict.get("anime365")
+    if al and a3:
+        return (
+            f"[al:{aid}/s:{sid}] {title}: "
+            f"AL({al.get('status')} {al.get('progress')}ep ★{al.get('score_raw')}) vs "
+            f"A365({a3.get('status')} {a3.get('episodes')}ep ★{a3.get('score')})"
+        )
+    return f"[al:{aid}/s:{sid}] {title}: {conflict.get('reason')}"
+
+
+def format_sync_result(
+    result: dict[str, Any],
+    *,
+    include_actions: Literal["none", "compact", "full"] = "compact",
+    max_actions: int = 25,
+    max_conflicts: int = 20,
+    max_unmapped: int = 12,
+) -> dict[str, Any]:
+    """Shrink sync_lists output for MCP context budgets while preserving full summary."""
+    if include_actions == "full":
+        return result
+
+    base: dict[str, Any] = {
+        "run_id": result["run_id"],
+        "dry_run": result["dry_run"],
+        "conflict_policy": result["conflict_policy"],
+        "direction": result["direction"],
+        "summary": result["summary"],
+        "split_entries_skipped": result.get("split_entries_skipped") or [],
+    }
+    if include_actions == "none":
+        return base
+
+    actions = result.get("actions") or []
+    conflicts = result.get("conflicts") or []
+    unm_al = result.get("unmapped_anilist") or []
+    unm_a3 = result.get("unmapped_anime365") or []
+
+    base["actions"] = [_compact_action_line(a) for a in actions[:max_actions]]
+    if len(actions) > max_actions:
+        base["actions_truncated"] = len(actions) - max_actions
+    base["conflicts"] = [_compact_conflict_line(c) for c in conflicts[:max_conflicts]]
+    if len(conflicts) > max_conflicts:
+        base["conflicts_truncated"] = len(conflicts) - max_conflicts
+    base["unmapped_anilist"] = [
+        f"[al:{u.get('anilist_id')}] {u.get('title')} ({u.get('status')} {u.get('progress')}ep)"
+        for u in unm_al[:max_unmapped]
+    ]
+    if len(unm_al) > max_unmapped:
+        base["unmapped_anilist_truncated"] = len(unm_al) - max_unmapped
+    base["unmapped_anime365"] = [
+        f"[s:{u.get('series_id')}] {u.get('title')} ({u.get('status')} {u.get('episodes')}ep)"
+        for u in unm_a3[:max_unmapped]
+    ]
+    if len(unm_a3) > max_unmapped:
+        base["unmapped_anime365_truncated"] = len(unm_a3) - max_unmapped
+    return base
