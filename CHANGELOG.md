@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/gridness/anime365-mcp/compare/v0.1.1...v0.1.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **playback:** attach subtitles on cold cache and fix IINA/mpv subtitle flags ([7c69642](https://github.com/gridness/anime365-mcp/commit/7c696425e98677f6229352863a1b185c2ea19c79))
+
 ## [0.1.1](https://github.com/gridness/anime365-mcp/compare/v0.1.0...v0.1.1) (2026-12-25)
 
 
