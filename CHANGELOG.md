@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/gridness/anime365-mcp/compare/v0.1.2...v0.1.3) (2026-12-25)
+
+
+### Features
+
+* **mcp:** compact payloads, diff/sub filters, and extract_audio_clip ([6e07c57](https://github.com/gridness/anime365-mcp/commit/6e07c575f56130d5d7d8c7f627d58681efc2f502))
+
 ## [0.1.2](https://github.com/gridness/anime365-mcp/compare/v0.1.1...v0.1.2) (2026-12-25)
 
 
