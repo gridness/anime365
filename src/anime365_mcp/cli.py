@@ -163,7 +163,7 @@ async def _cmd_auth_status() -> int:
                 f"days_left: {al_jwt.get('days_remaining')})"
             )
             try:
-                viewer = await app.anilist.get_viewer()
+                viewer = await app.anilist.get_viewer(force_refresh=True)
                 print(f"  Viewer: {viewer['name']} (id={viewer['id']})")
             except Exception as exc:
                 print(f"  Viewer verification failed: {exc}")
@@ -233,7 +233,7 @@ async def _cmd_auth_anilist(args: argparse.Namespace, *, settings: Settings | No
     app = AppContext(settings=cfg)
     try:
         app.anilist.set_token(token)
-        viewer = await app.anilist.get_viewer()
+        viewer = await app.anilist.get_viewer(force_refresh=True)
         backend = cfg.set_anilist_token(token)
         cfg.set_anilist_username(str(viewer["name"]))
         jwt_info = inspect_jwt_expiry(token)
@@ -319,7 +319,11 @@ async def _cmd_sync(args: argparse.Namespace) -> int:
         await app.ensure_ready()
         if args.refresh_index:
             idx = await app.resolver.sync_catalog_index()
-            print(f"Catalog index refreshed: {idx['total_indexed']} series.")
+            fribb = await app.resolver.refresh_fribb_map()
+            print(
+                f"Catalog index refreshed: {idx['total_indexed']} series, "
+                f"{fribb['total_rows']} Fribb rows."
+            )
         result = await app.sync_engine.sync(
             dry_run=args.dry_run,
             conflict_policy=args.policy,
@@ -343,9 +347,10 @@ async def _cmd_daemon(args: argparse.Namespace) -> int:
         cycle = 0
         while True:
             try:
-                # Refresh catalog index on startup and every 24 cycles.
+                # Refresh catalog index + Fribb map on startup and every 24 cycles.
                 if cycle % 24 == 0:
                     await app.resolver.sync_catalog_index()
+                    await app.resolver.refresh_fribb_map()
                 res = await app.sync_engine.sync(
                     dry_run=False,
                     conflict_policy=args.policy,

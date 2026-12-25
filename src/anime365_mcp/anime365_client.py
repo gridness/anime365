@@ -16,7 +16,7 @@ import httpx
 from anime365 import AsyncAnime365
 from anime365._core import absolutize, parse_payload
 from anime365.errors import Anime365Error, Anime365NetworkError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from anime365_mcp.config import Settings
 
@@ -25,6 +25,18 @@ PersonalListStatus = Literal["planned", "watching", "completed", "on_hold", "dro
 PersonalListReadStatus = Literal[
     "planned", "watching", "completed", "on_hold", "dropped", "rewatching"
 ]
+RU_SEASONS: dict[str, str] = {
+    "winter": "Зима",
+    "spring": "Весна",
+    "summer": "Лето",
+    "fall": "Осень",
+    "autumn": "Осень",
+}
+TRANSLATION_COMPACT_FIELDS = (
+    "id,seriesId,episodeId,type,typeKind,typeLang,qualityType,height,width,"
+    "authorsSummary,authorsList,isActive,priority,addedDateTime,updatedDateTime,"
+    "url,embedUrl,duration"
+)
 
 
 class _ApiModel(BaseModel):
@@ -106,10 +118,20 @@ class StreamOption(_ApiModel):
     height: int | None = None
     urls: list[str] = Field(default_factory=list)
 
+    @field_validator("urls", mode="before")
+    @classmethod
+    def _none_urls_to_list(cls, v: Any) -> Any:
+        return [] if v is None else v
+
 
 class DownloadOption(_ApiModel):
     height: int | None = None
     url: str = ""
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _none_url_to_str(cls, v: Any) -> Any:
+        return "" if v is None else v
 
 
 class EmbedTranslation(_ApiModel):
@@ -119,6 +141,11 @@ class EmbedTranslation(_ApiModel):
     stream: list[StreamOption] = Field(default_factory=list)
     download: list[DownloadOption] = Field(default_factory=list)
 
+    @field_validator("stream", "download", mode="before")
+    @classmethod
+    def _none_media_to_list(cls, v: Any) -> Any:
+        return [] if v is None else v
+
 
 class User(_ApiModel):
     id: int | None = None
@@ -127,25 +154,45 @@ class User(_ApiModel):
     is_premium: bool = Field(default=False, alias="isPremium")
     premium_until: str | None = Field(default=None, alias="premiumUntil")
 
+    @field_validator("is_premium", mode="before")
+    @classmethod
+    def _none_premium_to_false(cls, v: Any) -> Any:
+        return False if v is None else v
+
 
 class AnimeListSeries(_ApiModel):
     id: int
     title: str
     poster_url: str = Field(default="", alias="posterUrl")
 
+    @field_validator("poster_url", mode="before")
+    @classmethod
+    def _none_poster_to_str(cls, v: Any) -> Any:
+        return "" if v is None else v
+
 
 class AnimeListEntry(_ApiModel):
     id: int
     series_id: int = Field(alias="seriesId")
     status: PersonalListReadStatus
-    episodes: int
-    score: int
+    episodes: int = 0
+    score: int = 0
     comment: str | None = None
     rewatches: int = 0
     started_date_time: str | None = Field(default=None, alias="startedDateTime")
     ended_date_time: str | None = Field(default=None, alias="endedDateTime")
-    updated_date_time: str = Field(alias="updatedDateTime")
+    updated_date_time: str = Field(default="", alias="updatedDateTime")
     series: AnimeListSeries
+
+    @field_validator("episodes", "score", "rewatches", mode="before")
+    @classmethod
+    def _none_int_to_zero(cls, v: Any) -> Any:
+        return 0 if v is None else v
+
+    @field_validator("updated_date_time", mode="before")
+    @classmethod
+    def _none_dt_to_str(cls, v: Any) -> Any:
+        return "" if v is None else v
 
 
 class WatchNextDisplayDate(_ApiModel):
@@ -287,8 +334,16 @@ class Anime365Client:
         fields: list[str] | None = None,
     ) -> list[Series]:
         self.refresh_token_from_settings()
-        # API silently ignores `query` when `chips` is passed; chips requires `autumn_YYYY`.
-        norm_season = "autumn" if season and season.lower() == "fall" else season
+        # Anime365 /series?season= matches exact Russian "<Сезон> <Год>" (e.g. "Осень 2023").
+        norm_season: str | None = None
+        if season:
+            clean_s = season.strip()
+            ru_name = RU_SEASONS.get(clean_s.lower())
+            if ru_name is not None:
+                if year is not None:
+                    norm_season = f"{ru_name} {year}"
+            else:
+                norm_season = clean_s
         params: dict[str, Any] = {"limit": limit, "offset": offset}
         if chips:
             params["chips"] = chips
@@ -396,10 +451,18 @@ class Anime365Client:
                     params=query,
                     headers={"User-Agent": self.settings.user_agent},
                 )
+                if 300 <= resp.status_code < 400:
+                    last_err = Anime365NetworkError(
+                        f"{mirror} redirected (HTTP {resp.status_code}); refusing to forward token"
+                    )
+                    continue
                 if resp.status_code >= 500:
                     last_err = Anime365NetworkError(f"{mirror} returned HTTP {resp.status_code}")
                     continue
-                return parse_payload(resp.json())
+                parsed = parse_payload(resp.json())
+                if mirror in self._sdk._mirrors:
+                    self._sdk._active_mirror_index = self._sdk._mirrors.index(mirror)
+                return parsed
             except (httpx.HTTPError, ValueError) as exc:
                 last_err = exc
                 continue
@@ -426,8 +489,9 @@ class Anime365Client:
         *,
         is_active: int = 1,
         chunk_size: int = 30,
+        fields: str | None = TRANSLATION_COMPACT_FIELDS,
     ) -> list[Translation]:
-        """Bulk-fetch translations via `episodeId[]` in chunks of 30 (avoids N+1 waterfalls)."""
+        """Bulk-fetch compact translations via `episodeId[]` in chunks of 30."""
         if not episode_ids:
             return []
         unique = sorted(set(episode_ids))
@@ -437,6 +501,8 @@ class Anime365Client:
             params = [("episodeId[]", str(eid)) for eid in chunk]
             params.append(("isActive", str(is_active)))
             params.append(("limit", "5000"))
+            if fields:
+                params.append(("fields", fields))
             data = await self._request_array_params("/translations", params)
             if isinstance(data, list):
                 results.extend(Translation.model_validate(item) for item in data)
@@ -649,8 +715,11 @@ class Anime365Client:
             if exc.code != 404:
                 raise
         try:
+            create_status: PersonalListStatus = (
+                status if status is not None else ("watching" if (episodes or 0) > 0 else "planned")
+            )
             return await self.add_to_my_anime_list(
-                series_id, status=status, episodes=episodes, score=score, comment=comment
+                series_id, status=create_status, episodes=episodes, score=score, comment=comment
             )
         except Anime365Error as exc:
             if exc.code == 409:

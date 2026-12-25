@@ -237,5 +237,108 @@ async def test_ensure_first_available_skips_hardsub_404(tmp_path: Path) -> None:
         assert picked.id == 2
         assert doc["line_count"] == 2
         assert len(lines) == 2
+
+        # Re-querying cached translation with include_signs=True returns sign lines from raw file
+        # without clobbering the dialogue-only FTS5 index.
+        _, signed_lines = await engine.ensure_indexed(picked, include_signs=True)
+        signed_texts = [line["text"] for line in signed_lines]
+        assert "Opening song lyrics" in signed_texts
+        assert "Chapter 1" in signed_texts
+        cached_clean = await store.get_all_subtitle_lines(picked.id)
+        assert len(cached_clean) == 2
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_replace_fribb_map_handles_live_dict_and_list_schema(tmp_path: Path) -> None:
+    store = Store(tmp_path / "fribb.db")
+    await store.open()
+    try:
+        rows = [
+            {
+                "anilist_id": 290,
+                "mal_id": 290,
+                "anidb_id": 1,
+                "tvdb_id": 72025,
+                "themoviedb_id": {"tv": 26209},
+                "kitsu_id": 265,
+                "imdb_id": ["tt0286390", "tt9999999"],
+            },
+            {
+                "anilist_id": 154587,
+                "mal_id": 52991,
+                "thetvdb_id": "424536",
+                "themoviedb_id": {"movie": [62913, 62914]},
+                "imdb_id": [],
+            },
+            {
+                "anilist_id": 1,
+                "mal_id": 1,
+                "tmdb_id": 30991,
+                "imdb_id": "tt0213338",
+            },
+            {"type": "TV"},  # no IDs -> skipped
+        ]
+        inserted = await store.replace_fribb_map(rows)
+        assert inserted == 3
+
+        r1 = await store.lookup_fribb_by_anilist(290)
+        assert r1 is not None
+        assert r1["tmdb_id"] == 26209
+        assert r1["tvdb_id"] == 72025
+        assert r1["imdb_id"] == "tt0286390"
+
+        r2 = await store.lookup_fribb_by_anilist(154587)
+        assert r2 is not None
+        assert r2["tmdb_id"] == 62913
+        assert r2["tvdb_id"] == 424536
+        assert r2["imdb_id"] is None
+
+        bulk = await store.lookup_fribb_bulk_by_mal([290, 52991, 999999])
+        assert set(bulk.keys()) == {290, 52991}
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_search_subtitle_fts_handles_punctuation_and_invalid_syntax(tmp_path: Path) -> None:
+    store = Store(tmp_path / "fts.db")
+    await store.open()
+    try:
+        await store.upsert_subtitle_doc(
+            translation_id=500,
+            series_id=30414,
+            anilist_id=154587,
+            episode_id=1,
+            episode_int=1,
+            lang="subEn",
+            quality_type="bd",
+            authors="Test",
+            duration_ms=60_000,
+            raw_path=None,
+            lines=[
+                {
+                    "start_ms": 1000,
+                    "end_ms": 3000,
+                    "style": "Default",
+                    "text": "Don't give up! hello:world anti-hero",
+                }
+            ],
+        )
+
+        # Punctuation / colon / apostrophe / unbalanced quote / bare operator must not raise.
+        res1 = await store.search_subtitle_fts("don't give up")
+        assert res1["total"] == 1
+        res2 = await store.search_subtitle_fts("hello:world")
+        assert res2["total"] == 1
+        res3 = await store.search_subtitle_fts("anti-hero")
+        assert res3["total"] == 1
+        res4 = await store.search_subtitle_fts('"""unbalanced')
+        assert res4["total"] == 0
+        res5 = await store.search_subtitle_fts("   ")
+        assert res5["total"] == 0
+        res6 = await store.search_subtitle_fts("OR")
+        assert res6["total"] == 0
     finally:
         await store.close()

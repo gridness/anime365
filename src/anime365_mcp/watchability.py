@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import statistics
 import subprocess
@@ -20,7 +21,7 @@ from typing import Any, Literal
 from rapidfuzz import fuzz
 
 from anime365_mcp.anilist_client import AniListClient
-from anime365_mcp.anime365_client import Anime365Client, Translation, parse_main_episode_int
+from anime365_mcp.anime365_client import Anime365Client, Series, Translation, parse_main_episode_int
 from anime365_mcp.config import Settings
 from anime365_mcp.db import Store
 from anime365_mcp.resolver import IdResolver
@@ -29,6 +30,29 @@ from anime365_mcp.subtitles import SubtitleEngine
 CACHE_TTL_AIRING = 15 * 60
 CACHE_TTL_FINISHED_BD = 7 * 86400
 CACHE_TTL_FINISHED_TV = 24 * 3600
+MAX_FULL_MATRIX_EPISODES = 120
+
+
+def _merge_studio_pref(
+    pref: dict[str, Any] | None,
+    *,
+    translation_type: str | None = None,
+    author_pattern: str | None = None,
+    quality_type: str | None = None,
+    min_height: int | None = None,
+) -> tuple[str | None, str | None, str | None, int | None]:
+    """Merge explicit filters with studio pref without leaking author across types."""
+    pref_type = pref.get("translation_type") if pref else None
+    type_overridden = bool(translation_type and pref_type and translation_type != pref_type)
+    use_type = translation_type or pref_type
+    use_author = (
+        author_pattern
+        if author_pattern is not None
+        else (None if type_overridden else (pref.get("author_pattern") if pref else None))
+    )
+    use_qual = quality_type or (pref.get("quality_type") if pref else None)
+    use_height = min_height or (pref.get("min_height") if pref else None)
+    return use_type, use_author, use_qual, use_height
 
 
 def _author_matches(tr: Translation, pattern: str | None) -> bool:
@@ -83,7 +107,11 @@ class WatchabilityEngine:
         self.subtitles = subtitles
 
     async def get_series_release_matrix(
-        self, series_id: int, *, force_refresh: bool = False
+        self,
+        series_id: int,
+        *,
+        force_refresh: bool = False,
+        series: Series | None = None,
     ) -> dict[str, Any]:
         """Return cached per-episode release summary for one Anime365 series."""
         if not force_refresh:
@@ -99,7 +127,10 @@ class WatchabilityEngine:
                 if int(time.time()) - int(cached.get("checked_at", 0)) <= ttl:
                     return cached
 
-        series = await self.a365.get_series_by_id(series_id)
+        if series is None:
+            series = await self.a365.get_series_by_id(
+                series_id, fields=["id", "isAiring", "episodes"]
+            )
         main_eps: list[tuple[int, int]] = []
         for ep in series.episodes or []:
             ep_num = parse_main_episode_int(ep)
@@ -107,10 +138,25 @@ class WatchabilityEngine:
                 main_eps.append((ep_num, int(ep.id)))
         main_eps.sort(key=lambda item: item[0])
 
-        ep_id_to_num = {eid: num for num, eid in main_eps}
-        translations = await self.a365.get_translations_for_episodes([eid for _, eid in main_eps])
+        sampled = len(main_eps) > MAX_FULL_MATRIX_EPISODES
+        if sampled:
+            mid_start = max(15, len(main_eps) // 2 - 5)
+            fetch_eps = list(
+                dict.fromkeys(
+                    [
+                        *main_eps[:15],
+                        *main_eps[mid_start : mid_start + 10],
+                        *main_eps[-15:],
+                    ]
+                )
+            )
+        else:
+            fetch_eps = main_eps
 
-        per_episode: dict[int, list[dict[str, Any]]] = {num: [] for num, _ in main_eps}
+        ep_id_to_num = {eid: num for num, eid in fetch_eps}
+        translations = await self.a365.get_translations_for_episodes([eid for _, eid in fetch_eps])
+
+        per_episode: dict[int, list[dict[str, Any]]] = {num: [] for num, _ in fetch_eps}
         type_ep_sets: dict[str, set[int]] = {}
         bd_eps: set[int] = set()
         studio_ep_sets: dict[str, set[int]] = {}
@@ -158,7 +204,9 @@ class WatchabilityEngine:
             "series_id": series_id,
             "is_airing": bool(series.is_airing),
             "total_main_episodes": len(main_eps),
-            "episode_numbers": [num for num, _ in main_eps],
+            "sampled": sampled,
+            "sampled_episodes_count": len(fetch_eps),
+            "episode_numbers": [num for num, _ in fetch_eps],
             "has_bd": len(bd_eps) > 0,
             "bd_episodes_count": len(bd_eps),
             "coverage_by_type": {k: len(v) for k, v in sorted(type_ep_sets.items())},
@@ -168,6 +216,25 @@ class WatchabilityEngine:
         }
         await self.store.set_translation_cache(series_id, payload, is_airing=bool(series.is_airing))
         return payload
+
+    async def _prefetch_release_matrices(
+        self, series_ids: list[int], *, concurrency: int = 4
+    ) -> dict[int, dict[str, Any]]:
+        unique = list(dict.fromkeys(series_ids))
+        if not unique:
+            return {}
+        sem = asyncio.Semaphore(max(1, concurrency))
+        matrices: dict[int, dict[str, Any]] = {}
+
+        async def _one(sid: int) -> None:
+            async with sem:
+                try:
+                    matrices[sid] = await self.get_series_release_matrix(sid)
+                except Exception:
+                    return
+
+        await asyncio.gather(*(_one(sid) for sid in unique))
+        return matrices
 
     async def get_episode_releases(
         self,
@@ -288,12 +355,6 @@ class WatchabilityEngine:
 
         # Fallback to global studio pref if caller omitted filter criteria.
         global_pref = await self.store.get_studio_pref("global")
-        eff_type = translation_type or (
-            global_pref.get("translation_type") if global_pref else None
-        )
-        eff_author = author_pattern or (global_pref.get("author_pattern") if global_pref else None)
-        eff_qual = quality_type or (global_pref.get("quality_type") if global_pref else None)
-        eff_height = min_height or (global_pref.get("min_height") if global_pref else None)
 
         genres_l = {g.lower() for g in genres} if genres else None
         tags_l = {t.lower() for t in tags} if tags else None
@@ -335,6 +396,12 @@ class WatchabilityEngine:
         resolved_map = await self.resolver.resolve_many_anilist(
             [(int(e["mediaId"]), (e.get("media") or {}).get("idMal")) for e in candidates]
         )
+        candidate_sids = [
+            res.series_id
+            for entry in candidates
+            if (res := resolved_map.get(int(entry["mediaId"]))) and res.series_id
+        ]
+        matrices = await self._prefetch_release_matrices(candidate_sids)
 
         matches: list[dict[str, Any]] = []
         for entry in candidates:
@@ -348,20 +415,17 @@ class WatchabilityEngine:
             series_pref = await self.store.resolve_studio_pref(
                 anilist_id=aid, series_id=res.series_id
             )
-            use_type = translation_type or (
-                series_pref.get("translation_type") if series_pref else eff_type
-            )
-            use_author = author_pattern or (
-                series_pref.get("author_pattern") if series_pref else eff_author
-            )
-            use_qual = quality_type or (
-                series_pref.get("quality_type") if series_pref else eff_qual
-            )
-            use_height = min_height or (
-                series_pref.get("min_height") if series_pref else eff_height
+            use_type, use_author, use_qual, use_height = _merge_studio_pref(
+                series_pref or global_pref,
+                translation_type=translation_type,
+                author_pattern=author_pattern,
+                quality_type=quality_type,
+                min_height=min_height,
             )
 
-            matrix = await self.get_series_release_matrix(res.series_id)
+            matrix = matrices.get(res.series_id)
+            if not matrix:
+                continue
             per_ep = matrix.get("per_episode") or {}
             matching_eps: list[int] = []
             matched_studios: set[str] = set()
@@ -389,10 +453,15 @@ class WatchabilityEngine:
                     matching_eps.append(int(ep_str))
 
             expected_eps = media.get("episodes") or matrix.get("total_main_episodes") or 0
-            is_binge_ready = (
-                expected_eps > 0
-                and len(matching_eps) >= expected_eps
-                and (media.get("status") == "FINISHED" or not matrix.get("is_airing"))
+            is_sampled = bool(matrix.get("sampled"))
+            sampled_count = int(matrix.get("sampled_episodes_count") or len(per_ep))
+            full_coverage = (
+                len(matching_eps) >= sampled_count > 0
+                if is_sampled
+                else (expected_eps > 0 and len(matching_eps) >= expected_eps)
+            )
+            is_binge_ready = full_coverage and (
+                media.get("status") == "FINISHED" or not matrix.get("is_airing")
             )
             if not matching_eps:
                 continue
@@ -401,34 +470,36 @@ class WatchabilityEngine:
 
             progress = int(entry.get("progress") or 0)
             unwatched_ready = [ep for ep in sorted(matching_eps) if ep > progress]
-            matches.append(
-                {
-                    "anilist_id": aid,
-                    "series_id": res.series_id,
-                    "mal_id": res.mal_id,
-                    "title": (media.get("title") or {}).get("romaji"),
-                    "title_en": (media.get("title") or {}).get("english"),
-                    "anilist_status": entry.get("status"),
-                    "media_status": media.get("status"),
-                    "format": media.get("format"),
-                    "average_score": media.get("averageScore"),
-                    "episodes_total": expected_eps,
-                    "my_progress": progress,
-                    "matching_episodes_count": len(matching_eps),
-                    "unwatched_ready_episodes": unwatched_ready[:15],
-                    "binge_ready": is_binge_ready,
-                    "has_bd": matrix.get("has_bd"),
-                    "bd_episodes_count": matrix.get("bd_episodes_count"),
-                    "coverage_by_type": matrix.get("coverage_by_type"),
-                    "matched_studios": sorted(matched_studios)[:8],
-                    "applied_filter": {
-                        "type": use_type,
-                        "author": use_author,
-                        "quality": use_qual,
-                        "min_height": use_height,
-                    },
-                }
-            )
+            match_row: dict[str, Any] = {
+                "anilist_id": aid,
+                "series_id": res.series_id,
+                "mal_id": res.mal_id,
+                "title": (media.get("title") or {}).get("romaji"),
+                "title_en": (media.get("title") or {}).get("english"),
+                "anilist_status": entry.get("status"),
+                "media_status": media.get("status"),
+                "format": media.get("format"),
+                "average_score": media.get("averageScore"),
+                "episodes_total": expected_eps,
+                "my_progress": progress,
+                "matching_episodes_count": len(matching_eps),
+                "unwatched_ready_episodes": unwatched_ready[:15],
+                "binge_ready": is_binge_ready,
+                "has_bd": matrix.get("has_bd"),
+                "bd_episodes_count": matrix.get("bd_episodes_count"),
+                "coverage_by_type": matrix.get("coverage_by_type"),
+                "matched_studios": sorted(matched_studios)[:8],
+                "applied_filter": {
+                    "type": use_type,
+                    "author": use_author,
+                    "quality": use_qual,
+                    "min_height": use_height,
+                },
+            }
+            if is_sampled:
+                match_row["sampled"] = True
+                match_row["sampled_episodes_count"] = sampled_count
+            matches.append(match_row)
             if len(matches) >= limit:
                 break
 
@@ -475,6 +546,13 @@ class WatchabilityEngine:
                     s["airingAt"]
                 )
 
+        current_sids = [
+            res.series_id
+            for entry in current_entries
+            if (res := res_current.get(int(entry["mediaId"]))) and res.series_id
+        ]
+        current_matrices = await self._prefetch_release_matrices(current_sids)
+
         ongoing_pipeline: list[dict[str, Any]] = []
         now = int(time.time())
 
@@ -504,9 +582,9 @@ class WatchabilityEngine:
                 ),
             }
 
-            if res and res.series_id:
+            if res and res.series_id and res.series_id in current_matrices:
                 pref = await self.store.resolve_studio_pref(anilist_id=aid, series_id=res.series_id)
-                matrix = await self.get_series_release_matrix(res.series_id)
+                matrix = current_matrices[res.series_id]
                 per_ep = matrix.get("per_episode") or {}
 
                 raw_or_en_max = 0
@@ -611,18 +689,34 @@ class WatchabilityEngine:
                 }
             )
 
-        # Check Blu-ray availability on up to 20 FINISHED PLANNING/PAUSED titles.
+        # Check Blu-ray availability on up to 20 top-priority FINISHED PLANNING/PAUSED titles.
         bd_ready: list[dict[str, Any]] = []
         if check_bd_upgrades:
             finished_pp = [
                 e for e in planning_paused if (e.get("media") or {}).get("status") == "FINISHED"
-            ][:20]
+            ]
+            finished_pp.sort(
+                key=lambda e: (
+                    int(e.get("priority") or 0),
+                    int((e.get("media") or {}).get("averageScore") or 0),
+                ),
+                reverse=True,
+            )
+            finished_pp = finished_pp[:20]
+            pp_sids = [
+                res.series_id
+                for entry in finished_pp
+                if (res := all_resolved.get(int(entry["mediaId"]))) and res.series_id
+            ]
+            pp_matrices = await self._prefetch_release_matrices(pp_sids)
             for entry in finished_pp:
                 aid = int(entry["mediaId"])
                 res = all_resolved.get(aid)
                 if not res or not res.series_id:
                     continue
-                matrix = await self.get_series_release_matrix(res.series_id)
+                matrix = pp_matrices.get(res.series_id)
+                if not matrix:
+                    continue
                 if matrix.get("has_bd"):
                     media = entry.get("media") or {}
                     total_eps = media.get("episodes") or matrix.get("total_main_episodes") or 0
@@ -715,14 +809,23 @@ class WatchabilityEngine:
             res_map = await self.resolver.resolve_many_anilist(
                 [(int(c["anilist_id"]), c.get("mal_id")) for c in candidates]
             )
+            avail_sids = [
+                res.series_id
+                for c in candidates
+                if (res := res_map.get(int(c["anilist_id"]))) and res.series_id
+            ]
+            avail_matrices = await self._prefetch_release_matrices(avail_sids)
             for c in candidates:
                 res = res_map.get(int(c["anilist_id"]))
                 if res and res.series_id:
                     c["series_id"] = res.series_id
-                    matrix = await self.get_series_release_matrix(res.series_id)
-                    c["anime365_available"] = matrix.get("total_main_episodes", 0) > 0
-                    c["has_bd"] = matrix.get("has_bd")
-                    c["coverage_by_type"] = matrix.get("coverage_by_type")
+                    matrix = avail_matrices.get(res.series_id)
+                    if matrix:
+                        c["anime365_available"] = matrix.get("total_main_episodes", 0) > 0
+                        c["has_bd"] = matrix.get("has_bd")
+                        c["coverage_by_type"] = matrix.get("coverage_by_type")
+                    else:
+                        c["anime365_available"] = None
                 else:
                     c["series_id"] = None
                     c["anime365_available"] = False
@@ -739,6 +842,7 @@ class WatchabilityEngine:
         series_id: int,
         mal_id: int | None,
         episode_number: int,
+        anilist_id: int | None = None,
         translation_id: int | None = None,
         translation_type: str | None = None,
         author_pattern: str | None = None,
@@ -763,10 +867,15 @@ class WatchabilityEngine:
             if chosen is None:
                 chosen = await self.a365.get_translation_by_id(translation_id)
         else:
-            pref = await self.store.resolve_studio_pref(series_id=series_id)
-            use_type = translation_type or (pref.get("translation_type") if pref else None)
-            use_author = author_pattern or (pref.get("author_pattern") if pref else None)
-            use_qual = quality_type or (pref.get("quality_type") if pref else None)
+            pref = await self.store.resolve_studio_pref(
+                anilist_id=anilist_id, series_id=series_id
+            )
+            use_type, use_author, use_qual, _ = _merge_studio_pref(
+                pref,
+                translation_type=translation_type,
+                author_pattern=author_pattern,
+                quality_type=quality_type,
+            )
 
             filtered = [
                 t
@@ -779,7 +888,11 @@ class WatchabilityEngine:
             if not filtered:
                 filtered = [t for t in translations if t.is_active != 0]
             filtered.sort(
-                key=lambda t: (1 if t.quality_type == "bd" else 0, int(t.height or 0)),
+                key=lambda t: (
+                    1 if t.quality_type == "bd" else 0,
+                    int(t.height or 0),
+                    int(t.priority or 0),
+                ),
                 reverse=True,
             )
             chosen = filtered[0] if filtered else None
@@ -795,25 +908,25 @@ class WatchabilityEngine:
         secondary_sub_path: str | None = None
         if is_softsub and launch_player in {"iina", "mpv"}:
             try:
-                doc, _ = await self.subtitles.ensure_indexed(chosen, episode_int=episode_number)
+                doc, _ = await self.subtitles.ensure_indexed(
+                    chosen, anilist_id=anilist_id, episode_int=episode_number
+                )
                 primary_sub_path = doc.get("raw_path")
             except Exception:
                 primary_sub_path = None
 
         if secondary_sub_lang:
-            sec_tr = self.subtitles.pick_subtitle_translation(
+            sec_candidates = self.subtitles.rank_subtitle_translations(
                 translations,
                 lang_type=secondary_sub_lang,
                 preferred_quality=chosen.quality_type,
             )
-            if sec_tr is not None:
-                try:
-                    sec_doc, _ = await self.subtitles.ensure_indexed(
-                        sec_tr, episode_int=episode_number
-                    )
-                    secondary_sub_path = sec_doc.get("raw_path")
-                except Exception:
-                    secondary_sub_path = None
+            sec_hit = await self.subtitles.ensure_first_available(
+                sec_candidates, anilist_id=anilist_id, episode_int=episode_number
+            )
+            if sec_hit is not None:
+                _, sec_doc, _ = sec_hit
+                secondary_sub_path = sec_doc.get("raw_path")
 
         stream_info: dict[str, Any] | None = None
         stream_error: str | None = None

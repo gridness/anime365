@@ -191,5 +191,139 @@ async def test_fastmcp_server_registers_all_19_tools_and_executes_locally(tmp_pa
 
             quotes = await client.call_tool("search_quotes", {"query": "nonexistent"})
             assert quotes.data["total"] == 0
+
+            # Invalid studio pref scope is rejected cleanly.
+            with pytest.raises(Exception, match="Invalid scope"):
+                await client.call_tool(
+                    "manage_studio_preferences",
+                    {"action": "set", "scope": "154587", "translation_type": "subRu"},
+                )
     finally:
         await ctx.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_anilist_stats_sort_enum_viewer_cache_and_schedule_chunking(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        use_keyring=False,
+        _anilist_token_override="fake-jwt",
+    )
+    calls: list[str] = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode()
+        calls.append(body)
+        if "Viewer" in body:
+            return httpx.Response(200, json={"data": {"Viewer": {"id": 7, "name": "gridness"}}})
+        if "statistics" in body:
+            assert "scores(sort: MEAN_SCORE)" in body
+            assert "scores(sort: SCORE)" not in body
+            return httpx.Response(
+                200,
+                json={"data": {"User": {"id": 7, "name": "gridness", "statistics": {"anime": {}}}}},
+            )
+        if "airingSchedules" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "Page": {
+                            "pageInfo": {"hasNextPage": False},
+                            "airingSchedules": [
+                                {"id": 1, "mediaId": 1, "episode": 1, "airingAt": 1000}
+                            ],
+                        }
+                    }
+                },
+            )
+        return httpx.Response(200, json={"data": {}})
+
+    respx.post(ANILIST_ENDPOINT).mock(side_effect=responder)
+    client = AniListClient(settings)
+    try:
+        v1 = await client.get_viewer()
+        v2 = await client.get_viewer()
+        assert v1["id"] == v2["id"] == 7
+        assert sum(1 for c in calls if "Viewer" in c) == 1
+
+        await client.get_viewer(force_refresh=True)
+        assert sum(1 for c in calls if "Viewer" in c) == 2
+
+        user = await client.get_user_statistics()
+        assert user["name"] == "gridness"
+
+        # 65 media IDs must be split across 2 requests (50 + 15).
+        scheds = await client.get_airing_schedules(media_ids=list(range(1, 66)))
+        assert len(scheds) == 2
+        assert sum(1 for c in calls if "airingSchedules" in c) == 2
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_anime365_russian_season_compact_fields_null_models_and_upsert_default_status(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        data_dir=tmp_path,
+        use_keyring=False,
+        anime365_mirrors=("https://smotret-anime.app/api",),
+        _anime365_token_override="tok",
+    )
+    series_route = respx.get("https://smotret-anime.app/api/series").mock(
+        return_value=httpx.Response(200, json={"data": []})
+    )
+    tr_route = respx.get("https://smotret-anime.app/api/translations").mock(
+        return_value=httpx.Response(200, json={"data": []})
+    )
+    respx.get("https://smotret-anime.app/api/translations/embed/55").mock(
+        return_value=httpx.Response(
+            200,
+            json={"data": {"embedUrl": None, "stream": None, "download": None}},
+        )
+    )
+    respx.patch("https://smotret-anime.app/api/me/anime-list/30414").mock(
+        return_value=httpx.Response(404, json={"error": {"code": 404, "message": "Not found"}})
+    )
+    post_route = respx.post("https://smotret-anime.app/api/me/anime-list").mock(
+        return_value=httpx.Response(
+            201,
+            json={
+                "data": {
+                    "id": 1,
+                    "seriesId": 30414,
+                    "status": "watching",
+                    "episodes": 5,
+                    "score": None,
+                    "updatedDateTime": None,
+                    "series": {"id": 30414, "title": "Frieren", "posterUrl": None},
+                }
+            },
+        )
+    )
+
+    client = Anime365Client(settings)
+    try:
+        await client.search_series(season="FALL", year=2023)
+        assert series_route.calls[0].request.url.params.get("season") == "Осень 2023"
+
+        await client.get_translations_for_episodes([101, 102])
+        fields_param = tr_route.calls[0].request.url.params.get("fields") or ""
+        assert "authorsSummary" in fields_param
+        assert "series," not in fields_param
+
+        embed = await client.get_translation_embed(55)
+        assert embed.stream == [] and embed.download == []
+
+        entry = await client.upsert_my_anime_list_entry(30414, episodes=5)
+        assert entry.status == "watching"
+        assert entry.score == 0
+        assert entry.series.poster_url == ""
+        assert '"status": "watching"' in post_route.calls[0].request.content.decode() or (
+            '"status":"watching"' in post_route.calls[0].request.content.decode()
+        )
+    finally:
+        await client.aclose()

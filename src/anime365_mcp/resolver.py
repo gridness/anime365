@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -205,6 +206,8 @@ class IdResolver:
                     media = await self.anilist.get_media_details(mal_id=res.mal_id)
                     if media:
                         res.anilist_id = int(media["id"])
+                if res.anilist_id and not row.get("anilist_id"):
+                    await self.store.update_series_anilist_ids([(series_id, res.anilist_id)])
                 return res
             return ResolvedIds(anilist_id=anilist_id, series_id=series_id, mal_id=mal_id)
 
@@ -301,25 +304,123 @@ class IdResolver:
         # 4. Resolve starting from free-text query.
         if query:
             a365_hits = await self.a365.search_series(query=query, limit=5)
-            al_hits = (await self.anilist.search_media(search=query, per_page=5)).get("media") or []
             if a365_hits:
                 rows = [self._series_obj_to_row(s) for s in a365_hits]
                 await self.store.upsert_series_batch(rows)
-                best = self._best_title_match(query, rows)
-                if best:
+                best, best_score = self._best_title_match_with_score(query, rows)
+                if best and best_score >= 70.0:
                     return await self.resolve(
                         anilist_id=best.get("anilist_id"),
                         series_id=int(best["series_id"]),
                         mal_id=best.get("mal_id"),
                     )
+            al_hits = (await self.anilist.search_media(search=query, per_page=5)).get("media") or []
             if al_hits:
                 top = al_hits[0]
                 return await self.resolve(
                     anilist_id=int(top["id"]),
                     mal_id=top.get("idMal"),
                 )
+            if a365_hits:
+                rows = [self._series_obj_to_row(s) for s in a365_hits]
+                best, _ = self._best_title_match_with_score(query, rows)
+                if best:
+                    return await self.resolve(
+                        anilist_id=best.get("anilist_id"),
+                        series_id=int(best["series_id"]),
+                        mal_id=best.get("mal_id"),
+                    )
 
         return ResolvedIds()
+
+    async def resolve_many_series(self, series_ids: list[int]) -> dict[int, ResolvedIds]:
+        """Bulk-resolve Anime365 series_ids -> AniList IDs via SQLite, Fribb & batched AniList."""
+        unique = sorted(set(series_ids))
+        if not unique:
+            return {}
+
+        idx_map = await self.store.lookup_series_bulk_by_id(unique)
+
+        # Fetch any series missing from local series_index with bounded concurrency.
+        missing_sids = [sid for sid in unique if sid not in idx_map]
+        if missing_sids:
+            sem = asyncio.Semaphore(4)
+
+            async def _fetch_one(sid: int) -> dict[str, Any] | None:
+                async with sem:
+                    try:
+                        s = await self.a365.get_series_by_id(sid)
+                        return self._series_obj_to_row(s)
+                    except Exception:
+                        return None
+
+            fetched = [r for r in await asyncio.gather(*(_fetch_one(s) for s in missing_sids)) if r]
+            if fetched:
+                await self.store.upsert_series_batch(fetched)
+                for row in fetched:
+                    idx_map[int(row["series_id"])] = row
+
+        resolved: dict[int, ResolvedIds] = {}
+        need_mal_lookup: list[tuple[int, int]] = []
+        for sid in unique:
+            row = idx_map.get(sid)
+            if not row:
+                resolved[sid] = ResolvedIds(series_id=sid, source="unmapped")
+                continue
+            al_id = row.get("anilist_id")
+            mal_id = row.get("mal_id")
+            res = ResolvedIds(
+                anilist_id=int(al_id) if al_id else None,
+                series_id=sid,
+                mal_id=int(mal_id) if mal_id else None,
+                anidb_id=row.get("anidb_id"),
+                title=row.get("title_romaji") or row.get("title_en") or row.get("title_ru"),
+                source="series_index" if al_id else "series_index:no_anilist",
+            )
+            resolved[sid] = res
+            if res.anilist_id is None and res.mal_id is not None:
+                need_mal_lookup.append((sid, res.mal_id))
+
+        backfill: list[tuple[int, int]] = []
+        if need_mal_lookup:
+            # First check local Fribb cross-DB map (0 network calls).
+            fribb_by_mal = await self.store.lookup_fribb_bulk_by_mal(
+                [mid for _, mid in need_mal_lookup]
+            )
+            still_need_anilist: list[tuple[int, int]] = []
+            for sid, mid in need_mal_lookup:
+                f_row = fribb_by_mal.get(mid)
+                if f_row and f_row.get("anilist_id"):
+                    aid = int(f_row["anilist_id"])
+                    resolved[sid].anilist_id = aid
+                    resolved[sid].tvdb_id = f_row.get("tvdb_id")
+                    resolved[sid].tmdb_id = f_row.get("tmdb_id")
+                    resolved[sid].source = "fribb:mal"
+                    backfill.append((sid, aid))
+                else:
+                    still_need_anilist.append((sid, mid))
+
+            # Batch any remaining MAL IDs through AniList (50 IDs per GraphQL request).
+            if still_need_anilist:
+                media_list = await self.anilist.get_media_batch(
+                    mal_ids=[mid for _, mid in still_need_anilist]
+                )
+                al_by_mal = {
+                    int(m["idMal"]): int(m["id"])
+                    for m in media_list
+                    if m.get("idMal") and m.get("id")
+                }
+                for sid, mid in still_need_anilist:
+                    aid = al_by_mal.get(mid)
+                    if aid is not None:
+                        resolved[sid].anilist_id = aid
+                        resolved[sid].source = "anilist:mal_batch"
+                        backfill.append((sid, aid))
+
+        if backfill:
+            await self.store.update_series_anilist_ids(backfill)
+
+        return resolved
 
     async def resolve_many_anilist(
         self, entries: list[tuple[int, int | None]]
@@ -445,9 +546,11 @@ class IdResolver:
         return active[0] if active else candidates[0]
 
     @staticmethod
-    def _best_title_match(query: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    def _best_title_match_with_score(
+        query: str, rows: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any] | None, float]:
         if not rows:
-            return None
+            return None, 0.0
         q = query.lower().strip()
         best_row = rows[0]
         best_score = -1.0
@@ -461,4 +564,9 @@ class IdResolver:
             if score > best_score:
                 best_score = score
                 best_row = row
-        return best_row
+        return best_row, max(best_score, 0.0)
+
+    @staticmethod
+    def _best_title_match(query: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+        best, _ = IdResolver._best_title_match_with_score(query, rows)
+        return best

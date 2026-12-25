@@ -373,6 +373,14 @@ class SubtitleEngine:
         if not force_refresh:
             existing = await self.store.get_subtitle_doc(tid)
             if existing:
+                if include_signs and existing.get("raw_path"):
+                    raw_file = Path(str(existing["raw_path"]))
+                    if raw_file.is_file():
+                        raw_cached = raw_file.read_text(encoding="utf-8")
+                        signed_lines, _ = parse_and_clean_subtitles(raw_cached, include_signs=True)
+                        for idx, item in enumerate(signed_lines):
+                            item["line_index"] = idx
+                        return existing, signed_lines
                 lines = await self.store.get_all_subtitle_lines(tid)
                 return existing, lines
 
@@ -715,7 +723,9 @@ class SubtitleEngine:
         doc = await self.store.get_subtitle_doc(translation_id)
         if not doc:
             tr = await self.a365.get_translation_by_id(translation_id)
-            doc, lines = await self.ensure_indexed(tr)
+            ep_int = parse_main_episode_int(tr.episode) if tr.episode else None
+            al_id = tr.series.anilist_id if tr.series else None
+            doc, lines = await self.ensure_indexed(tr, anilist_id=al_id, episode_int=ep_int)
         else:
             lines = await self.store.get_all_subtitle_lines(translation_id)
 

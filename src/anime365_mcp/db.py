@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -169,6 +170,72 @@ def _now() -> int:
     return int(time.time())
 
 
+def _coerce_int(value: Any) -> int | None:
+    """Coerce scalar, list, or Fribb-style dict ({'tv': 123} / {'movie': [456]}) to int."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        s = value.strip()
+        if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+            return int(s)
+        return None
+    if isinstance(value, list):
+        for item in value:
+            coerced = _coerce_int(item)
+            if coerced is not None:
+                return coerced
+        return None
+    if isinstance(value, dict):
+        for key in ("tv", "movie"):
+            if key in value:
+                coerced = _coerce_int(value[key])
+                if coerced is not None:
+                    return coerced
+        for item in value.values():
+            coerced = _coerce_int(item)
+            if coerced is not None:
+                return coerced
+        return None
+    return None
+
+
+def _coerce_imdb_id(value: Any) -> str | None:
+    """Coerce Fribb imdb_id (str or list[str]) into a single string."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        s = value.strip()
+        return s or None
+    if isinstance(value, list):
+        for item in value:
+            coerced = _coerce_imdb_id(item)
+            if coerced is not None:
+                return coerced
+        return None
+    if isinstance(value, dict):
+        for item in value.values():
+            coerced = _coerce_imdb_id(item)
+            if coerced is not None:
+                return coerced
+        return None
+    return str(value)
+
+
+_FTS_TOKEN_RE = re.compile(r"\S+")
+
+
+def _escape_fts5_literal(query: str) -> str:
+    """Escape arbitrary user text as literal double-quoted FTS5 terms."""
+    tokens = _FTS_TOKEN_RE.findall(query.strip())
+    if not tokens:
+        return ""
+    return " ".join('"' + tok.replace('"', '""') + '"' for tok in tokens)
+
+
 class Store:
     """Async SQLite store shared across MCP tools and sync worker."""
 
@@ -322,6 +389,39 @@ class Store:
                         result[aid] = d
         return result
 
+    async def lookup_series_bulk_by_id(
+        self, series_ids: list[int]
+    ) -> dict[int, dict[str, Any]]:
+        if not series_ids:
+            return {}
+        result: dict[int, dict[str, Any]] = {}
+        unique = sorted(set(series_ids))
+        for i in range(0, len(unique), 500):
+            chunk = unique[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = f"SELECT * FROM series_index WHERE series_id IN ({placeholders})"
+            async with self.conn.execute(sql, chunk) as cur:
+                for row in await cur.fetchall():
+                    d = dict(row)
+                    result[int(d["series_id"])] = d
+        return result
+
+    async def update_series_anilist_ids(self, pairs: list[tuple[int, int]]) -> int:
+        """Backfill missing anilist_id on cached series_index rows."""
+        if not pairs:
+            return 0
+        now = _now()
+        await self.conn.executemany(
+            """
+            UPDATE series_index
+            SET anilist_id = ?, updated_at = ?
+            WHERE series_id = ? AND anilist_id IS NULL
+            """,
+            [(anilist_id, now, series_id) for series_id, anilist_id in pairs],
+        )
+        await self.conn.commit()
+        return len(pairs)
+
     async def lookup_series_bulk_by_mal(self, mal_ids: list[int]) -> dict[int, dict[str, Any]]:
         if not mal_ids:
             return {}
@@ -362,29 +462,39 @@ class Store:
     # ----- Fribb cross-DB map -----
 
     async def replace_fribb_map(self, rows: list[dict[str, Any]]) -> int:
-        await self.conn.execute("DELETE FROM fribb_map")
-        params = [
-            (
-                r.get("anilist_id"),
-                r.get("mal_id"),
-                r.get("anidb_id"),
-                r.get("thetvdb_id") or r.get("tvdb_id"),
-                r.get("themoviedb_id") or r.get("tmdb_id"),
-                r.get("kitsu_id"),
-                r.get("imdb_id"),
+        params: list[tuple[Any, ...]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            al_id = _coerce_int(r.get("anilist_id"))
+            mal_id = _coerce_int(r.get("mal_id"))
+            anidb_id = _coerce_int(r.get("anidb_id"))
+            if not (al_id or mal_id or anidb_id):
+                continue
+            tvdb_id = _coerce_int(r.get("thetvdb_id"))
+            if tvdb_id is None:
+                tvdb_id = _coerce_int(r.get("tvdb_id"))
+            tmdb_id = _coerce_int(r.get("themoviedb_id"))
+            if tmdb_id is None:
+                tmdb_id = _coerce_int(r.get("tmdb_id"))
+            kitsu_id = _coerce_int(r.get("kitsu_id"))
+            imdb_id = _coerce_imdb_id(r.get("imdb_id"))
+            params.append((al_id, mal_id, anidb_id, tvdb_id, tmdb_id, kitsu_id, imdb_id))
+
+        try:
+            await self.conn.execute("DELETE FROM fribb_map")
+            await self.conn.executemany(
+                """
+                INSERT INTO fribb_map(
+                    anilist_id, mal_id, anidb_id, tvdb_id, tmdb_id, kitsu_id, imdb_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
             )
-            for r in rows
-            if r.get("anilist_id") or r.get("mal_id") or r.get("anidb_id")
-        ]
-        await self.conn.executemany(
-            """
-            INSERT INTO fribb_map(
-                anilist_id, mal_id, anidb_id, tvdb_id, tmdb_id, kitsu_id, imdb_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            params,
-        )
-        await self.conn.commit()
+            await self.conn.commit()
+        except Exception:
+            await self.conn.rollback()
+            raise
         await self.set_meta("fribb_synced_at", str(_now()))
         return len(params)
 
@@ -401,6 +511,23 @@ class Store:
         ) as cur:
             row = await cur.fetchone()
             return dict(row) if row else None
+
+    async def lookup_fribb_bulk_by_mal(self, mal_ids: list[int]) -> dict[int, dict[str, Any]]:
+        if not mal_ids:
+            return {}
+        result: dict[int, dict[str, Any]] = {}
+        unique = sorted(set(mal_ids))
+        for i in range(0, len(unique), 500):
+            chunk = unique[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = f"SELECT * FROM fribb_map WHERE mal_id IN ({placeholders})"
+            async with self.conn.execute(sql, chunk) as cur:
+                for row in await cur.fetchall():
+                    d = dict(row)
+                    mid = d.get("mal_id")
+                    if mid is not None and int(mid) not in result:
+                        result[int(mid)] = d
+        return result
 
     # ----- ID Overrides -----
 
@@ -500,6 +627,13 @@ class Store:
                 base_a365_updated_at,
                 _now(),
             ),
+        )
+        await self.conn.commit()
+
+    async def delete_sync_baseline(self, anilist_id: int, series_id: int) -> None:
+        await self.conn.execute(
+            "DELETE FROM sync_baseline WHERE anilist_id = ? AND series_id = ?",
+            (anilist_id, series_id),
         )
         await self.conn.commit()
 
@@ -769,21 +903,31 @@ class Store:
         limit: int = 25,
         offset: int = 0,
     ) -> dict[str, Any]:
-        where_clauses = ["subtitle_fts MATCH ?"]
-        params: list[Any] = [query]
+        clean_query = query.strip()
+        if not clean_query:
+            return {
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
+                "matches": [],
+            }
+
+        extra_clauses: list[str] = []
+        extra_params: list[Any] = []
         if lang:
-            where_clauses.append("d.lang = ?")
-            params.append(lang)
+            extra_clauses.append("d.lang = ?")
+            extra_params.append(lang)
         if series_ids:
             ph = ",".join("?" for _ in series_ids)
-            where_clauses.append(f"d.series_id IN ({ph})")
-            params.extend(series_ids)
+            extra_clauses.append(f"d.series_id IN ({ph})")
+            extra_params.extend(series_ids)
         if anilist_ids:
             ph = ",".join("?" for _ in anilist_ids)
-            where_clauses.append(f"d.anilist_id IN ({ph})")
-            params.extend(anilist_ids)
+            extra_clauses.append(f"d.anilist_id IN ({ph})")
+            extra_params.extend(anilist_ids)
 
-        where_sql = " AND ".join(where_clauses)
+        where_sql = " AND ".join(["subtitle_fts MATCH ?", *extra_clauses])
         count_sql = f"""
             SELECT COUNT(*)
             FROM subtitle_fts f
@@ -791,10 +935,6 @@ class Store:
             JOIN subtitle_docs d ON d.translation_id = l.translation_id
             WHERE {where_sql}
         """
-        async with self.conn.execute(count_sql, params) as cur:
-            row = await cur.fetchone()
-            total = int(row[0]) if row else 0
-
         data_sql = f"""
             SELECT
                 l.translation_id, l.line_index, l.start_ms, l.end_ms, l.text,
@@ -810,8 +950,30 @@ class Store:
             ORDER BY rank_score ASC
             LIMIT ? OFFSET ?
         """
-        async with self.conn.execute(data_sql, [*params, limit, offset]) as cur:
-            matches = [dict(r) for r in await cur.fetchall()]
+
+        async def _run_fts(fts_query: str) -> tuple[int, list[dict[str, Any]]]:
+            params = [fts_query, *extra_params]
+            async with self.conn.execute(count_sql, params) as cur:
+                row = await cur.fetchone()
+                cnt = int(row[0]) if row else 0
+            async with self.conn.execute(data_sql, [*params, limit, offset]) as cur:
+                rows = [dict(r) for r in await cur.fetchall()]
+            return cnt, rows
+
+        try:
+            total, matches = await _run_fts(clean_query)
+        except aiosqlite.OperationalError:
+            escaped = _escape_fts5_literal(clean_query)
+            if not escaped:
+                return {
+                    "total": 0,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": False,
+                    "matches": [],
+                }
+            total, matches = await _run_fts(escaped)
+
         return {
             "total": total,
             "offset": offset,

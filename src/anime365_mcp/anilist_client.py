@@ -122,9 +122,11 @@ class AniListClient:
         self._last_remaining: int | None = None
         self._last_reset: int | None = None
         self._token_override: str | None = None
+        self._viewer_cache: tuple[str, dict[str, Any]] | None = None
 
     def set_token(self, token: str | None) -> None:
         self._token_override = token
+        self._viewer_cache = None
 
     def _current_token(self) -> str | None:
         if self._token_override is not None:
@@ -193,6 +195,15 @@ class AniListClient:
             reraise=True,
         ):
             with attempt:
+                if (
+                    self._last_remaining is not None
+                    and self._last_remaining <= 1
+                    and self._last_reset is not None
+                ):
+                    wait_s = self._last_reset - time.time()
+                    if 0 < wait_s <= 15:
+                        await asyncio.sleep(wait_s + 0.25)
+
                 async with self._limiter:
                     resp = await self._http.post(ANILIST_ENDPOINT, json=payload, headers=headers)
                 self._adapt_rate_limit(resp.headers)
@@ -233,7 +244,15 @@ class AniListClient:
                         transient=True,
                     )
 
-                body = resp.json()
+                try:
+                    body = resp.json()
+                except ValueError as exc:
+                    raise AniListError(
+                        f"AniList returned non-JSON response (HTTP {resp.status_code}).",
+                        status_code=resp.status_code,
+                        transient=False,
+                    ) from exc
+
                 errors = body.get("errors")
                 if errors:
                     first = errors[0]
@@ -247,7 +266,15 @@ class AniListClient:
 
     # ----- Viewer & Identity -----
 
-    async def get_viewer(self) -> dict[str, Any]:
+    async def get_viewer(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        token = self._current_token()
+        if (
+            not force_refresh
+            and token
+            and self._viewer_cache is not None
+            and self._viewer_cache[0] == token
+        ):
+            return self._viewer_cache[1]
         query = """
         query {
             Viewer {
@@ -265,6 +292,8 @@ class AniListClient:
         viewer = data.get("Viewer")
         if not viewer:
             raise AniListError("Unable to resolve authenticated AniList Viewer.", status_code=401)
+        if token:
+            self._viewer_cache = (token, viewer)
         return viewer
 
     async def resolve_user_identity(
@@ -677,27 +706,33 @@ class AniListClient:
         }
         """
         schedules: list[dict[str, Any]] = []
-        page = 1
-        while page <= 5:
-            variables: dict[str, Any] = {
-                "page": page,
-                "perPage": max(1, min(50, per_page)),
-            }
-            if media_ids:
-                variables["mediaIds"] = media_ids[:50]
-            if airing_at_greater is not None:
-                variables["greater"] = airing_at_greater
-            if airing_at_lesser is not None:
-                variables["lesser"] = airing_at_lesser
-            if not_yet_aired is not None:
-                variables["notYetAired"] = not_yet_aired
+        id_chunks: list[list[int] | None] = (
+            [sorted(set(media_ids))[i : i + 50] for i in range(0, len(set(media_ids)), 50)]
+            if media_ids
+            else [None]
+        )
+        for chunk in id_chunks:
+            page = 1
+            while page <= 5:
+                variables: dict[str, Any] = {
+                    "page": page,
+                    "perPage": max(1, min(50, per_page)),
+                }
+                if chunk is not None:
+                    variables["mediaIds"] = chunk
+                if airing_at_greater is not None:
+                    variables["greater"] = airing_at_greater
+                if airing_at_lesser is not None:
+                    variables["lesser"] = airing_at_lesser
+                if not_yet_aired is not None:
+                    variables["notYetAired"] = not_yet_aired
 
-            data = await self.execute(query, variables)
-            page_obj = data.get("Page") or {}
-            schedules.extend(page_obj.get("airingSchedules") or [])
-            if not (page_obj.get("pageInfo") or {}).get("hasNextPage"):
-                break
-            page += 1
+                data = await self.execute(query, variables)
+                page_obj = data.get("Page") or {}
+                schedules.extend(page_obj.get("airingSchedules") or [])
+                if not (page_obj.get("pageInfo") or {}).get("hasNextPage"):
+                    break
+                page += 1
         return schedules
 
     async def get_user_statistics(
@@ -729,7 +764,7 @@ class AniListClient:
                         studios(sort: COUNT_DESC, limit: 15) {
                             studio { name } count meanScore minutesWatched
                         }
-                        scores(sort: SCORE) { score count minutesWatched }
+                        scores(sort: MEAN_SCORE) { score count minutesWatched }
                     }
                 }
             }

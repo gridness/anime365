@@ -31,6 +31,7 @@ DEFAULT_ANIME365_MIRRORS: tuple[str, ...] = (
     "https://smotret-anime.app/api",
     "https://smotret-anime.co/api",
     "https://smotret-anime.org/api",
+    "https://smotret-anime.online/api",
 )
 DEFAULT_ANKICONNECT_URL = "http://127.0.0.1:8765"
 KEYRING_SERVICE = "anime365-mcp"

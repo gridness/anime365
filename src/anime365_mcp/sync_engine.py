@@ -109,15 +109,15 @@ class SyncEngine:
             if res.series_id is not None:
                 series_to_al_ids.setdefault(res.series_id, []).append(aid)
 
-        # Resolve Anime365-only entries that were not already mapped from AniList.
-        a365_only_resolved: dict[int, int] = {}
+        # Resolve Anime365-only entries in bulk (SQLite + Fribb + batched AniList MAL lookup).
+        a365_only_entries = [e for e in a365_entries if e.series_id not in series_to_al_ids]
+        a365_only_resolved_map = await self.resolver.resolve_many_series(
+            [e.series_id for e in a365_only_entries]
+        )
         unmapped_a365: list[dict[str, Any]] = []
-        for entry in a365_entries:
-            if entry.series_id in series_to_al_ids:
-                continue
-            res = await self.resolver.resolve(series_id=entry.series_id)
-            if res.anilist_id is not None:
-                a365_only_resolved[entry.series_id] = res.anilist_id
+        for entry in a365_only_entries:
+            res = a365_only_resolved_map.get(entry.series_id)
+            if res and res.anilist_id is not None:
                 series_to_al_ids.setdefault(entry.series_id, []).append(res.anilist_id)
             else:
                 unmapped_a365.append(
@@ -128,6 +128,13 @@ class SyncEngine:
                         "episodes": entry.episodes,
                     }
                 )
+
+        # Also detect multiple Anime365 series mapping to the same AniList ID.
+        al_to_series_ids: dict[int, list[int]] = {}
+        for sid, aids in series_to_al_ids.items():
+            for aid in aids:
+                al_to_series_ids.setdefault(aid, []).append(sid)
+        duplicate_al_ids = {aid for aid, sids in al_to_series_ids.items() if len(sids) > 1}
 
         actions: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
@@ -167,6 +174,18 @@ class SyncEngine:
                 continue
 
             aid = aids[0]
+            if aid in duplicate_al_ids:
+                split_skipped.append(
+                    {
+                        "series_id": series_id,
+                        "anilist_ids": [aid],
+                        "reason": (
+                            f"Multiple Anime365 series ({sorted(al_to_series_ids[aid])}) map to "
+                            f"AniList ID {aid}; update individually via update_watch_progress."
+                        ),
+                    }
+                )
+                continue
             al_entry = al_by_id.get(aid)
             base = baselines.get((aid, series_id))
 
@@ -665,6 +684,13 @@ class SyncEngine:
                     a365_result = {"deleted": True, "series_id": resolved.series_id}
                 except Exception as exc:
                     errors["anime365"] = str(exc)
+            if (
+                target == "both"
+                and not errors
+                and resolved.anilist_id is not None
+                and resolved.series_id is not None
+            ):
+                await self.store.delete_sync_baseline(resolved.anilist_id, resolved.series_id)
             return {
                 "resolved": resolved.to_dict(),
                 "deleted": True,

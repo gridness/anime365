@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Annotated, Any, Literal
 
 from anime365.errors import Anime365Error, Anime365NetworkError
@@ -23,7 +24,9 @@ from anime365_mcp.anime365_client import parse_main_episode_int
 from anime365_mcp.config import inspect_jwt_expiry
 from anime365_mcp.runtime import AppContext
 from anime365_mcp.subtitles import format_ms
-from anime365_mcp.sync_engine import ConflictPolicy
+from anime365_mcp.sync_engine import ConflictPolicy, _status_equivalent, al_score_to_a365
+
+_STUDIO_SCOPE_RE = re.compile(r"^(?:global|(?:al|a365):\d+)$")
 
 INSTRUCTIONS = """\
 Unified MCP server combining AniList (metadata, watchlists, relations, schedules, stats)
@@ -105,7 +108,7 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
             }
             if al_token:
                 try:
-                    viewer = await app.anilist.get_viewer()
+                    viewer = await app.anilist.get_viewer(force_refresh=True)
                     al_info["viewer"] = {
                         "id": viewer.get("id"),
                         "name": viewer.get("name"),
@@ -280,7 +283,11 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                     if media_format in {"TV", "MOVIE", "OVA", "ONA", "SPECIAL"}
                     else None
                 )
-                is_airing: Literal[0, 1] | None = 1 if media_status == "RELEASING" else None
+                is_airing: Literal[0, 1] | None = (
+                    1
+                    if media_status == "RELEASING"
+                    else (0 if media_status == "FINISHED" else None)
+                )
                 series_list = await app.a365.search_series(
                     query=query,
                     year=year,
@@ -309,7 +316,13 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                             "url": s.url,
                         }
                     )
-                out["anime365"] = {"count": len(a365_items), "items": a365_items}
+                a365_block: dict[str, Any] = {"count": len(a365_items), "items": a365_items}
+                if season and year is None:
+                    a365_block["note"] = (
+                        "Anime365 requires `year` alongside `season` for season filtering; "
+                        "season filter was skipped for Anime365."
+                    )
+                out["anime365"] = a365_block
 
             return out
         except Exception as exc:
@@ -434,7 +447,9 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                     "url": series.url,
                 }
                 if include_release_matrix:
-                    matrix = await app.watchability.get_series_release_matrix(resolved.series_id)
+                    matrix = await app.watchability.get_series_release_matrix(
+                        resolved.series_id, series=series
+                    )
                     a365_block["release_summary"] = {
                         "has_bd": matrix.get("has_bd"),
                         "bd_episodes_count": matrix.get("bd_episodes_count"),
@@ -673,8 +688,8 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                 in_sync = bool(
                     a365_e
                     and int(r["progress"] or 0) == int(a365_e.episodes)
-                    and a365_status_map.get(str(r["status"]))
-                    in {a365_e.status, "watching" if r["status"] == "REPEATING" else None}
+                    and _status_equivalent(str(r["status"]), a365_e.status)
+                    and al_score_to_a365(r["score_raw"]) == int(a365_e.score)
                 )
                 merged.append(
                     {
@@ -701,16 +716,18 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
 
             # Include Anime365-only entries not present on AniList.
             if not custom_list:
-                for sid, a365_e in a365_by_series.items():
-                    if sid in seen_series:
-                        continue
+                unseen_sids = [sid for sid in a365_by_series if sid not in seen_series]
+                idx_by_sid = await app.store.lookup_series_bulk_by_id(unseen_sids)
+                for sid in unseen_sids:
+                    a365_e = a365_by_series[sid]
                     if status_filter and a365_e.status != a365_status_map.get(status_filter):
                         continue
                     if q and q not in a365_e.series.title.lower():
                         continue
+                    idx_row = idx_by_sid.get(sid)
                     merged.append(
                         {
-                            "anilist_id": None,
+                            "anilist_id": idx_row.get("anilist_id") if idx_row else None,
                             "series_id": sid,
                             "title": a365_e.series.title,
                             "anilist": None,
@@ -866,6 +883,11 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
             await app.ensure_ready()
             if action == "list":
                 return {"preferences": await app.store.list_studio_prefs()}
+            if not _STUDIO_SCOPE_RE.match(scope):
+                raise ValueError(
+                    f"Invalid scope '{scope}'. Expected 'global', 'al:<anilist_id>', "
+                    "or 'a365:<series_id>'."
+                )
             if action == "get":
                 return {"scope": scope, "preference": await app.store.get_studio_pref(scope)}
             if action == "delete":
@@ -1502,6 +1524,14 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
                         None,
                     )
                     if not ep:
+                        missing_sub.append(
+                            {
+                                "anilist_id": aid,
+                                "series_id": sid,
+                                "title": title,
+                                "error": f"Episode {episode_number} not found",
+                            }
+                        )
                         continue
                     trs = await app.a365.get_translations_for_episodes([int(ep.id)])
                     candidates = app.subtitles.rank_subtitle_translations(trs, lang_type=lang)
@@ -1677,6 +1707,7 @@ def create_server(ctx: AppContext | None = None) -> FastMCP:
             return await app.watchability.resolve_stream_or_play(
                 series_id=resolved.series_id,
                 mal_id=resolved.mal_id,
+                anilist_id=resolved.anilist_id,
                 episode_number=episode_number + resolved.episode_offset,
                 translation_id=translation_id,
                 translation_type=translation_type,

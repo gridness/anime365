@@ -68,6 +68,18 @@ class FakeAniList:
     async def get_media_details(self, **_: Any) -> dict[str, Any] | None:
         return None
 
+    async def get_media_batch(
+        self, *, media_ids: list[int] | None = None, mal_ids: list[int] | None = None
+    ) -> list[dict[str, Any]]:
+        self.batch_calls = getattr(self, "batch_calls", [])
+        self.batch_calls.append({"media_ids": media_ids, "mal_ids": mal_ids})
+        mapping = getattr(self, "mal_to_al", {})
+        return [
+            {"id": mapping[m], "idMal": m}
+            for m in (mal_ids or [])
+            if m in mapping
+        ]
+
 
 class FakeAnime365:
     def __init__(self, entries: list[AnimeListEntry]) -> None:
@@ -315,5 +327,225 @@ async def test_resolver_builtin_split_override(tmp_path: Path) -> None:
         assert part2.episode_offset == 1
         assert part2.max_episodes == 1
         assert part2.source == "override"
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_resolve_many_series_batches_fribb_and_anilist_and_backfills(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "bulk_res.db")
+    await store.open()
+    try:
+        await store.upsert_series_batch(
+            [
+                {"series_id": 1, "anilist_id": 101, "mal_id": 1001, "title_romaji": "Direct"},
+                {"series_id": 2, "anilist_id": None, "mal_id": 2002, "title_romaji": "ViaFribb"},
+                {"series_id": 3, "anilist_id": None, "mal_id": 3003, "title_romaji": "ViaBatch"},
+                {"series_id": 4, "anilist_id": None, "mal_id": 4004, "title_romaji": "ViaBatch2"},
+            ]
+        )
+        await store.replace_fribb_map([{"anilist_id": 202, "mal_id": 2002, "tvdb_id": 99}])
+
+        al = FakeAniList([])
+        al.mal_to_al = {3003: 303, 4004: 404}  # type: ignore[attr-defined]
+        a365 = FakeAnime365([])
+        resolver = IdResolver(store, a365, al)  # type: ignore[arg-type]
+
+        res = await resolver.resolve_many_series([1, 2, 3, 4])
+        assert res[1].anilist_id == 101
+        assert res[2].anilist_id == 202 and res[2].source == "fribb:mal"
+        assert res[3].anilist_id == 303 and res[3].source == "anilist:mal_batch"
+        assert res[4].anilist_id == 404 and res[4].source == "anilist:mal_batch"
+        # Only ONE batched AniList request for both 3003 and 4004!
+        assert len(al.batch_calls) == 1  # type: ignore[attr-defined]
+        assert sorted(al.batch_calls[0]["mal_ids"]) == [3003, 4004]  # type: ignore[attr-defined]
+
+        # Backfilled into series_index -> second call makes 0 AniList requests!
+        row3 = await store.lookup_series_by_id(3)
+        assert row3 is not None and row3["anilist_id"] == 303
+        await resolver.resolve_many_series([1, 2, 3, 4])
+        assert len(al.batch_calls) == 1  # type: ignore[attr-defined]
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_skips_duplicate_anilist_and_delete_clears_baseline(tmp_path: Path) -> None:
+    store = Store(tmp_path / "dup.db")
+    await store.open()
+    try:
+        await store.upsert_series_batch(
+            [
+                {"series_id": 50, "anilist_id": 500, "mal_id": 5000, "title_romaji": "Dup A"},
+                {"series_id": 51, "anilist_id": 500, "mal_id": 5000, "title_romaji": "Dup B"},
+                {"series_id": 60, "anilist_id": 600, "mal_id": 6000, "title_romaji": "ToDelete"},
+            ]
+        )
+        await store.upsert_sync_baseline(
+            anilist_id=600,
+            series_id=60,
+            base_al_status="CURRENT",
+            base_al_progress=1,
+            base_al_score_raw=0,
+            base_al_updated_at=100,
+            base_a365_status="watching",
+            base_a365_episodes=1,
+            base_a365_score=0,
+            base_a365_updated_at="2026-12-25T00:00:00Z",
+        )
+        al = FakeAniList([_make_al(600, 6000, "CURRENT", 1, 0, "ToDelete")])
+        a365 = FakeAnime365(
+            [
+                _make_a365(50, "watching", 2, 0, "Dup A"),
+                _make_a365(51, "completed", 12, 0, "Dup B"),
+                _make_a365(60, "watching", 1, 0, "ToDelete"),
+            ]
+        )
+        resolver = IdResolver(store, a365, al)  # type: ignore[arg-type]
+        engine = SyncEngine(store, a365, al, resolver)  # type: ignore[arg-type]
+
+        res = await engine.sync(dry_run=True)
+        assert res["summary"]["split_entries_skipped"] == 2
+        assert res["summary"]["applied_or_planned"] == 0
+
+        del_res = await engine.atomic_update(anilist_id=600, delete=True, target="both")
+        assert del_res["errors"] == {}
+        assert (600, 60) not in await store.get_all_sync_baselines()
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_watchability_studio_pref_merge_sampling_and_merged_list_in_sync(
+    tmp_path: Path,
+) -> None:
+    from fastmcp import Client
+
+    from anime365_mcp.anime365_client import Series, Translation
+    from anime365_mcp.config import Settings
+    from anime365_mcp.runtime import AppContext
+    from anime365_mcp.server import create_server
+    from anime365_mcp.subtitles import SubtitleEngine
+    from anime365_mcp.watchability import WatchabilityEngine, _merge_studio_pref
+
+    # 1. Explicit translation_type override must NOT leak pref author_pattern from another type.
+    pref = {
+        "translation_type": "voiceRu",
+        "author_pattern": "StudioBand",
+        "quality_type": "bd",
+        "min_height": 1080,
+    }
+    t, a, q, h = _merge_studio_pref(pref, translation_type="subJa")
+    assert t == "subJa" and a is None and q == "bd" and h == 1080
+    t2, a2, _, _ = _merge_studio_pref(pref, translation_type="voiceRu")
+    assert t2 == "voiceRu" and a2 == "StudioBand"
+
+    # 2. Long >120 ep series is sampled cleanly & resolve_stream_or_play honors al:<id> pref.
+    class FakeWatchA365:
+        has_token = False
+
+        def __init__(self) -> None:
+            self.fetched_ep_ids: list[int] = []
+
+        async def get_series_by_id(self, series_id: int, **_: Any) -> Series:
+            eps = [_ep(1000 + i, str(i), "tv", 1) for i in range(1, 201)]
+            return Series(id=series_id, isAiring=1, episodes=eps)
+
+        async def get_translations_for_episodes(
+            self, episode_ids: list[int], **_: Any
+        ) -> list[Translation]:
+            self.fetched_ep_ids = list(episode_ids)
+            return [
+                Translation(
+                    id=10,
+                    seriesId=99,
+                    episodeId=episode_ids[0],
+                    type="voiceRu",
+                    qualityType="bd",
+                    height=1080,
+                    priority=50,
+                    authorsSummary="StudioBand",
+                    url="https://example.com/10",
+                ),
+                Translation(
+                    id=11,
+                    seriesId=99,
+                    episodeId=episode_ids[0],
+                    type="subRu",
+                    qualityType="bd",
+                    height=1080,
+                    priority=100,
+                    authorsSummary="YakuSub",
+                    url="https://example.com/11",
+                ),
+            ]
+
+        def public_subtitle_url(self, tid: int, fmt: str = "ass") -> str:
+            return f"https://example.com/{fmt}/{tid}"
+
+    settings = Settings(data_dir=tmp_path, use_keyring=False)
+    store = Store(settings.db_path)
+    await store.open()
+    try:
+        fake_a365 = FakeWatchA365()
+        fake_al = FakeAniList([])
+        resolver = IdResolver(store, fake_a365, fake_al)  # type: ignore[arg-type]
+        subs = SubtitleEngine(settings, store, fake_a365)  # type: ignore[arg-type]
+        watch = WatchabilityEngine(
+            settings,
+            store,
+            fake_a365,  # type: ignore[arg-type]
+            fake_al,  # type: ignore[arg-type]
+            resolver,
+            subs,
+        )
+
+        matrix = await watch.get_series_release_matrix(99)
+        assert matrix["total_main_episodes"] == 200
+        assert matrix["sampled"] is True
+        assert matrix["sampled_episodes_count"] == 40
+        assert len(fake_a365.fetched_ep_ids) == 40
+
+        await store.set_studio_pref(
+            "al:154587", translation_type="voiceRu", author_pattern="StudioBand"
+        )
+        stream = await watch.resolve_stream_or_play(
+            series_id=99, mal_id=None, anilist_id=154587, episode_number=1
+        )
+        assert stream["translation"]["translation_id"] == 10
+
+        # 3. get_my_lists(source="merged") REPEATING + watching is in_sync, score mismatch is not.
+        await store.upsert_series_batch(
+            [
+                {"series_id": 20, "anilist_id": 200, "mal_id": 2000, "title_romaji": "Rewatch"},
+                {"series_id": 21, "anilist_id": 201, "mal_id": 2001, "title_romaji": "ScoreDiff"},
+            ]
+        )
+        al2 = FakeAniList(
+            [
+                _make_al(200, 2000, "REPEATING", 4, 85, "Rewatch"),
+                _make_al(201, 2001, "COMPLETED", 12, 90, "ScoreDiff"),
+            ]
+        )
+        a365_2 = FakeAnime365(
+            [
+                _make_a365(20, "watching", 4, 8, "Rewatch"),
+                _make_a365(21, "completed", 12, 7, "ScoreDiff"),
+            ]
+        )
+        ctx = AppContext(
+            settings=settings,
+            store=store,
+            a365=a365_2,  # type: ignore[arg-type]
+            anilist=al2,  # type: ignore[arg-type]
+        )
+        mcp = create_server(ctx)
+        async with Client(mcp) as client:
+            merged = await client.call_tool("get_my_lists", {"source": "merged"})
+            by_id = {it["anilist_id"]: it for it in merged.data["items"]}
+            assert by_id[200]["in_sync"] is True
+            assert by_id[201]["in_sync"] is False
     finally:
         await store.close()
