@@ -17,9 +17,9 @@ from typing import Any
 import httpx
 from rapidfuzz import fuzz
 
-from anime365_mcp.anilist_client import AniListClient
-from anime365_mcp.anime365_client import Anime365Client
-from anime365_mcp.db import Store
+from anime365_cli.anilist_client import AniListClient
+from anime365_cli.anime365_client import Anime365Client
+from anime365_cli.db import Store
 
 FRIBB_URL = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json"
 FRIBB_TTL_SECONDS = 7 * 86400

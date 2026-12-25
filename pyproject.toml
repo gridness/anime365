@@ -1,7 +1,7 @@
 [project]
-name = "anime365-mcp"
+name = "anime365-cli"
 version = "0.1.3"
-description = "Unified Anime365 (Smotret-Anime) and AniList MCP server, bidirectional sync daemon, and subtitle/immersion toolkit"
+description = "AI-first Anime365 (Smotret-Anime) and AniList CLI, 2-way sync daemon, public subtitle/FTS5 toolkit, and bundled agent skill"
 readme = "README.md"
 license = "LicenseRef-KPLNC-1.0"
 license-files = ["LICENSE"]
@@ -9,12 +9,11 @@ requires-python = ">=3.12"
 authors = [
     { name = "gridness" },
 ]
-keywords = ["mcp", "anime365", "smotret-anime", "anilist", "fastmcp", "subtitles", "anki", "sync"]
+keywords = ["cli", "anime365", "smotret-anime", "anilist", "subtitles", "anki", "sync", "agent-skill"]
 dependencies = [
     "aiolimiter>=1.2.1",
     "aiosqlite>=0.21.0",
     "anime365>=2.0.0",
-    "fastmcp>=2.0.0",
     "httpx>=0.28.0",
     "keyring>=25.0.0",
     "platformdirs>=4.3.0",
@@ -22,21 +21,28 @@ dependencies = [
     "pysubs2>=1.8.0",
     "rapidfuzz>=3.10.0",
     "tenacity>=9.0.0",
+    "typer>=0.20.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/gridness/anime365-mcp"
-Repository = "https://github.com/gridness/anime365-mcp"
+Homepage = "https://github.com/gridness/anime365"
+Repository = "https://github.com/gridness/anime365"
 
 [project.scripts]
-anime365-mcp = "anime365_mcp.cli:main"
+anime365 = "anime365_cli.cli:main"
 
 [build-system]
 requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/anime365_mcp"]
+packages = ["src/anime365_cli"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills/anime365/SKILL.md" = "anime365_cli/skills/anime365/SKILL.md"
+
+[tool.hatch.build.targets.sdist]
+include = ["src/", "skills/", "tests/", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [dependency-groups]
 dev = [

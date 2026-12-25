@@ -16,9 +16,9 @@ from pathlib import Path
 
 import pytest
 
-from anime365_mcp.config import inspect_jwt_expiry
-from anime365_mcp.db import Store
-from anime365_mcp.subtitles import (
+from anime365_cli.config import inspect_jwt_expiry
+from anime365_cli.db import Store
+from anime365_cli.subtitles import (
     SubtitleEngine,
     format_ms,
     pair_dual_lines,
@@ -207,8 +207,8 @@ async def test_store_fts5_and_studio_prefs(tmp_path: Path) -> None:
 async def test_ensure_first_available_skips_hardsub_404(tmp_path: Path) -> None:
     from anime365.errors import Anime365Error
 
-    from anime365_mcp.anime365_client import Translation
-    from anime365_mcp.config import Settings
+    from anime365_cli.anime365_client import Translation
+    from anime365_cli.config import Settings
 
     class FakeA365Subs:
         async def fetch_subtitle_text(self, tid: int, *, fmt: str = "ass") -> tuple[str, str]:
@@ -359,12 +359,11 @@ async def test_search_subtitle_fts_handles_punctuation_and_invalid_syntax(tmp_pa
 async def test_compact_subtitles_index_all_translations_and_compact_quotes(tmp_path: Path) -> None:
     from typing import Any
 
-    from fastmcp import Client
-
-    from anime365_mcp.anime365_client import Episode, Series, Translation
-    from anime365_mcp.config import Settings
-    from anime365_mcp.runtime import AppContext
-    from anime365_mcp.server import create_server
+    from anime365_cli.anime365_client import Episode, Series, Translation
+    from anime365_cli.config import Settings
+    from anime365_cli.db import search_quotes_sync
+    from anime365_cli.runtime import AppContext
+    from anime365_cli.service import Anime365Service
 
     ass_ac = (
         "[Script Info]\nScriptType: v4.00+\n[Events]\n"
@@ -481,72 +480,62 @@ async def test_compact_subtitles_index_all_translations_and_compact_quotes(tmp_p
         ]
     )
     ctx = AppContext(settings=settings, store=store, a365=FakeMultiSubA365())  # type: ignore[arg-type]
-    mcp = create_server(ctx)
+    svc = Anime365Service(ctx)
     try:
-        async with Client(mcp) as client:
-            # 1. get_episode_subtitles compact + author_pattern + dual-sub alignment
-            sub = await client.call_tool(
-                "get_episode_subtitles",
-                {
-                    "series_id": 571,
-                    "episode_number": 3,
-                    "primary_lang": "subEn",
-                    "secondary_lang": "subRu",
-                    "author_pattern": "Crunchyroll",
-                },
-            )
-            assert sub.data["primary"]["authors"] == "Crunchyroll"
-            assert "lines_text" in sub.data and "lines" not in sub.data
-            assert (
-                "12:19 [0] All right! I'm all fired up! || Отлично, я аж воспылал!"
-                in (sub.data["lines_text"])
+        # 1. get_episode_subtitles compact + author_pattern + dual-sub alignment
+        sub = await svc.get_episode_subtitles(
+            series_id=571,
+            episode_number=3,
+            primary_lang="subEn",
+            secondary_lang="subRu",
+            author_pattern="Crunchyroll",
+        )
+        assert sub["primary"]["authors"] == "Crunchyroll"
+        assert "lines_text" in sub and "lines" not in sub
+        assert (
+            "12:19 [0] All right! I'm all fired up! || Отлично, я аж воспылал!" in sub["lines_text"]
+        )
+
+        # Non-matching author_pattern errors cleanly with available list
+        with pytest.raises(Exception, match="Available:"):
+            await svc.get_episode_subtitles(
+                series_id=571,
+                episode_number=3,
+                primary_lang="subEn",
+                author_pattern="NonExistentGroup",
             )
 
-            # Non-matching author_pattern errors cleanly with available list
-            with pytest.raises(Exception, match="Available:"):
-                await client.call_tool(
-                    "get_episode_subtitles",
-                    {
-                        "series_id": 571,
-                        "episode_number": 3,
-                        "primary_lang": "subEn",
-                        "author_pattern": "NonExistentGroup",
-                    },
-                )
+        # 2. index_subtitles with episode_start=3 & all_translations=True indexes both A&C & CR
+        idx = await svc.index_subtitles(
+            series_id=571,
+            lang="subEn",
+            episode_start=3,
+            episodes_per_series=5,
+            all_translations=True,
+        )
+        assert idx["episodes_indexed"] == 1
+        assert idx["translations_indexed"] == 2
 
-            # 2. index_subtitles with episode_start=3 & all_translations=True indexes both A&C & CR
-            idx = await client.call_tool(
-                "index_subtitles",
-                {
-                    "series_id": 571,
-                    "lang": "subEn",
-                    "episode_start": 3,
-                    "episodes_per_series": 5,
-                    "all_translations": True,
-                },
+        # Batch mode rejects all_translations=True
+        with pytest.raises(Exception, match="single anime"):
+            await svc.index_subtitles(
+                from_list_status="COMPLETED",
+                all_translations=True,
             )
-            assert idx.data["episodes_indexed"] == 1
-            assert idx.data["translations_indexed"] == 2
 
-            # Batch mode rejects all_translations=True
-            with pytest.raises(Exception, match="single anime"):
-                await client.call_tool(
-                    "index_subtitles",
-                    {"from_list_status": "COMPLETED", "all_translations": True},
-                )
+        # 3. search_quotes finds BOTH fansub & Crunchyroll in compact deduped format!
+        q_compact = await svc.search_quotes(query='"fired up"', series_id=571)
+        assert q_compact["total"] == 1
+        assert q_compact["series"]["571"]["title"] == "FAIRY TAIL"
+        assert q_compact["translations"]["41302"]["authors"] == "Crunchyroll"
+        assert "tr:41302 ep3 12:19 [0]" in q_compact["matches"][0]
 
-            # 3. search_quotes finds BOTH fansub & Crunchyroll in compact deduped format!
-            q_compact = await client.call_tool(
-                "search_quotes", {"query": '"fired up"', "series_id": 571}
-            )
-            assert q_compact.data["total"] == 1
-            assert q_compact.data["series"]["571"]["title"] == "FAIRY TAIL"
-            assert q_compact.data["translations"]["41302"]["authors"] == "Crunchyroll"
-            assert "tr:41302 ep3 12:19 [0]" in q_compact.data["matches"][0]
+        q_json = await svc.search_quotes(query='"fired up"', series_id=571, output_format="json")
+        assert len(json.dumps(q_compact)) < len(json.dumps(q_json))
 
-            q_json = await client.call_tool(
-                "search_quotes", {"query": '"fired up"', "series_id": 571, "format": "json"}
-            )
-            assert len(json.dumps(q_compact.data)) < len(json.dumps(q_json.data))
+        # 4. Sync stdlib offline FTS5 search matches async result
+        q_sync = search_quotes_sync(settings.db_path, '"fired up"', series_ids=[571])
+        assert q_sync["total"] == 1
+        assert q_sync["matches"][0]["translation_id"] == 41302
     finally:
         await store.close()

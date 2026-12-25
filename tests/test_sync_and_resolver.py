@@ -14,15 +14,15 @@ from typing import Any
 
 import pytest
 
-from anime365_mcp.anime365_client import (
+from anime365_cli.anime365_client import (
     AnimeListEntry,
     AnimeListSeries,
     Episode,
     parse_main_episode_int,
 )
-from anime365_mcp.db import Store
-from anime365_mcp.resolver import IdResolver
-from anime365_mcp.sync_engine import SyncEngine
+from anime365_cli.db import Store
+from anime365_cli.resolver import IdResolver
+from anime365_cli.sync_engine import SyncEngine
 
 
 class FakeAniList:
@@ -417,14 +417,12 @@ async def test_sync_skips_duplicate_anilist_and_delete_clears_baseline(tmp_path:
 async def test_watchability_studio_pref_merge_sampling_and_merged_list_in_sync(
     tmp_path: Path,
 ) -> None:
-    from fastmcp import Client
-
-    from anime365_mcp.anime365_client import Series, Translation
-    from anime365_mcp.config import Settings
-    from anime365_mcp.runtime import AppContext
-    from anime365_mcp.server import create_server
-    from anime365_mcp.subtitles import SubtitleEngine
-    from anime365_mcp.watchability import WatchabilityEngine, _merge_studio_pref
+    from anime365_cli.anime365_client import Series, Translation
+    from anime365_cli.config import Settings
+    from anime365_cli.runtime import AppContext
+    from anime365_cli.service import Anime365Service
+    from anime365_cli.subtitles import SubtitleEngine
+    from anime365_cli.watchability import WatchabilityEngine, _merge_studio_pref
 
     # 1. Explicit translation_type override must NOT leak pref author_pattern from another type.
     pref = {
@@ -537,12 +535,11 @@ async def test_watchability_studio_pref_merge_sampling_and_merged_list_in_sync(
             a365=a365_2,  # type: ignore[arg-type]
             anilist=al2,  # type: ignore[arg-type]
         )
-        mcp = create_server(ctx)
-        async with Client(mcp) as client:
-            merged = await client.call_tool("get_my_lists", {"source": "merged"})
-            by_id = {it["anilist_id"]: it for it in merged.data["items"]}
-            assert by_id[200]["in_sync"] is True
-            assert by_id[201]["in_sync"] is False
+        svc = Anime365Service(ctx)
+        merged = await svc.get_my_lists(source="merged")
+        by_id = {it["anilist_id"]: it for it in merged["items"]}
+        assert by_id[200]["in_sync"] is True
+        assert by_id[201]["in_sync"] is False
     finally:
         await store.close()
 
@@ -555,16 +552,16 @@ async def test_resolve_stream_or_play_attaches_subs_on_cold_cache_and_dual_subs(
 
     from anime365.errors import Anime365Error
 
-    from anime365_mcp import watchability as watch_mod
-    from anime365_mcp.anime365_client import (
+    from anime365_cli import watchability as watch_mod
+    from anime365_cli.anime365_client import (
         EmbedTranslation,
         Series,
         StreamOption,
         Translation,
     )
-    from anime365_mcp.config import Settings
-    from anime365_mcp.subtitles import SubtitleEngine
-    from anime365_mcp.watchability import WatchabilityEngine, _build_player_cmd
+    from anime365_cli.config import Settings
+    from anime365_cli.subtitles import SubtitleEngine
+    from anime365_cli.watchability import WatchabilityEngine, _build_player_cmd
 
     sample_ass = (
         "[Script Info]\nScriptType: v4.00+\n\n"
@@ -751,18 +748,16 @@ async def test_merged_diff_filters_compact_sync_releases_watch_urls_and_audio_cl
 ) -> None:
     import json
 
-    from fastmcp import Client
-
-    from anime365_mcp import watchability as watch_mod
-    from anime365_mcp.anime365_client import (
+    from anime365_cli import watchability as watch_mod
+    from anime365_cli.anime365_client import (
         EmbedTranslation,
         Series,
         StreamOption,
         Translation,
     )
-    from anime365_mcp.config import Settings
-    from anime365_mcp.runtime import AppContext
-    from anime365_mcp.server import create_server
+    from anime365_cli.config import Settings
+    from anime365_cli.runtime import AppContext
+    from anime365_cli.service import Anime365Service
 
     class FakeRichA365(FakeAnime365):
         async def get_series_by_id(self, series_id: int, **_: Any) -> Series:
@@ -879,114 +874,106 @@ async def test_merged_diff_filters_compact_sync_releases_watch_urls_and_audio_cl
         ]
     )
     ctx = AppContext(settings=settings, store=store, a365=a365, anilist=al)  # type: ignore[arg-type]
-    mcp = create_server(ctx)
+    svc = Anime365Service(ctx)
 
     try:
-        async with Client(mcp) as client:
-            # 1. get_my_lists summary_by_category + only_out_of_sync + diff_kind
-            cat = await client.call_tool(
-                "get_my_lists", {"source": "merged", "summary_by_category": True}
-            )
-            assert cat.data["summary"]["in_sync"] == 1
-            assert cat.data["summary"]["both_diff"] == 1
-            assert cat.data["summary"]["only_anilist"] == 1
-            assert cat.data["summary"]["only_anime365"] == 1
-            assert cat.data["summary"]["split"] == 2
-            assert cat.data["categories"]["both_diff"]["total"] == 1
-            assert "DiffShow" in cat.data["categories"]["both_diff"]["items"][0]
+        # 1. get_my_lists summary_by_category + only_out_of_sync (compact default & full)
+        cat = await svc.get_my_lists(source="merged", summary_by_category=True)
+        assert cat["summary"]["in_sync"] == 1
+        assert cat["summary"]["both_diff"] == 1
+        assert cat["summary"]["only_anilist"] == 1
+        assert cat["summary"]["only_anime365"] == 1
+        assert cat["summary"]["split"] == 2
+        assert cat["categories"]["both_diff"]["total"] == 1
+        assert "DiffShow" in cat["categories"]["both_diff"]["items"][0]
 
-            only_diff = await client.call_tool(
-                "get_my_lists", {"source": "merged", "only_out_of_sync": True}
-            )
-            assert only_diff.data["total"] == 5
-            assert all(not it["in_sync"] for it in only_diff.data["items"])
+        only_diff_compact = await svc.get_my_lists(source="merged", only_out_of_sync=True)
+        assert only_diff_compact["total"] == 5
+        assert all(isinstance(it, str) for it in only_diff_compact["items"])
 
-            # 2. sync_lists compact (default) vs none vs full
-            s_compact = await client.call_tool(
-                "sync_lists", {"dry_run": True, "conflict_policy": "manual"}
-            )
-            assert s_compact.data["summary"]["actions_by_kind"] == {
-                "create_on_a365": 1,
-                "create_on_anilist": 1,
-            }
-            assert isinstance(s_compact.data["actions"][0], str)
+        only_diff_full = await svc.get_my_lists(
+            source="merged", only_out_of_sync=True, compact=False
+        )
+        assert only_diff_full["total"] == 5
+        assert all(not it["in_sync"] for it in only_diff_full["items"])
 
-            s_none = await client.call_tool(
-                "sync_lists", {"dry_run": True, "include_actions": "none"}
-            )
-            assert "actions" not in s_none.data
+        # 2. sync_lists compact (default) vs none vs full
+        s_compact = await svc.sync_lists(dry_run=True, conflict_policy="manual")
+        assert s_compact["summary"]["actions_by_kind"] == {
+            "create_on_a365": 1,
+            "create_on_anilist": 1,
+        }
+        assert isinstance(s_compact["actions"][0], str)
 
-            # 3. search_anime includes catalog_index + my_list
-            sr = await client.call_tool("search_anime", {"query": "Aki Sora", "source": "anilist"})
-            assert sr.data["catalog_index"] == {"indexed": 6, "max_series_id": 48131}
-            assert sr.data["anilist"]["items"][0]["my_list"]["status"] == "COMPLETED"
+        s_none = await svc.sync_lists(dry_run=True, include_actions="none")
+        assert "actions" not in s_none
 
-            # 4. get_anime attaches watch_urls directly on short OVA episodes
-            ga = await client.call_tool("get_anime", {"series_id": 866})
-            eps = ga.data["anime365"]["episodes"]
-            assert len(eps) == 2
-            assert "subRu" in eps[0]["watch_urls"] and "subRu" in eps[1]["watch_urls"]
+        # 3. search_anime includes catalog_index + my_list
+        sr = await svc.search_anime(query="Aki Sora", source="anilist")
+        assert sr["catalog_index"] == {"indexed": 6, "max_series_id": 48131}
+        assert sr["anilist"]["items"][0]["my_list"]["status"] == "COMPLETED"
 
-            # 5. get_episode_releases compact caps groups and shrinks payload vs full
-            rel_c = await client.call_tool(
-                "get_episode_releases",
-                {"series_id": 866, "episode_number": 1, "include_aniskip": False},
-            )
-            rel_f = await client.call_tool(
-                "get_episode_releases",
-                {
-                    "series_id": 866,
-                    "episode_number": 1,
-                    "include_aniskip": False,
-                    "compact": False,
-                },
-            )
-            assert len(rel_c.data["groups"]["subRu"]) == 8
-            assert rel_c.data["group_totals"]["subRu"] == 10
-            assert rel_c.data["truncated_groups"]["subRu"] == 2
-            assert len(json.dumps(rel_c.data)) < len(json.dumps(rel_f.data))
+        # 4. get_anime attaches watch_urls directly on short OVA episodes
+        ga = await svc.get_anime(series_id=866)
+        eps = ga["anime365"]["episodes"]
+        assert len(eps) == 2
+        assert "subRu" in eps[0]["watch_urls"] and "subRu" in eps[1]["watch_urls"]
 
-            # 6. resolve_stream_or_play include_streams modes
-            rs_none = await client.call_tool(
-                "resolve_stream_or_play", {"series_id": 866, "episode_number": 1}
-            )
-            assert rs_none.data["stream"] is None
-            rs_best = await client.call_tool(
-                "resolve_stream_or_play",
-                {"series_id": 866, "episode_number": 1, "include_streams": "best"},
-            )
-            assert len(rs_best.data["stream"]["streams"]) == 1
-            assert rs_best.data["stream"]["streams"][0]["height"] == 1080
+        # 5. get_episode_releases compact caps groups and shrinks payload vs full
+        rel_c = await svc.get_episode_releases(
+            series_id=866, episode_number=1, include_aniskip=False
+        )
+        rel_f = await svc.get_episode_releases(
+            series_id=866, episode_number=1, include_aniskip=False, compact=False
+        )
+        assert len(rel_c["groups"]["subRu"]) == 8
+        assert rel_c["group_totals"]["subRu"] == 10
+        assert rel_c["truncated_groups"]["subRu"] == 2
+        assert len(json.dumps(rel_c)) < len(json.dumps(rel_f))
 
-            # 7. extract_audio_clip picks lowest-height stream (360p) & runs ffmpeg cleanly
-            ffmpeg_cmds: list[list[str]] = []
+        # 6. resolve_stream_or_play include_streams modes
+        rs_none = await svc.resolve_stream_or_play(series_id=866, episode_number=1)
+        assert rs_none["stream"] is None
+        rs_best = await svc.resolve_stream_or_play(
+            series_id=866, episode_number=1, include_streams="best"
+        )
+        assert len(rs_best["stream"]["streams"]) == 1
+        assert rs_best["stream"]["streams"][0]["height"] == 1080
 
-            class FakeProc:
-                returncode = 0
-                stderr = ""
+        # 7. get_stream_url lowest vs best
+        su_low = await svc.get_stream_url(series_id=866, episode_number=1, lowest=True)
+        assert su_low["height"] == 360
+        assert "360.mp4" in su_low["url"]
+        su_hi = await svc.get_stream_url(series_id=866, episode_number=1, lowest=False)
+        assert su_hi["height"] == 1080
+        assert "1080.mp4" in su_hi["url"]
 
-            def fake_run(cmd: list[str], **_: Any) -> FakeProc:
-                ffmpeg_cmds.append(list(cmd))
-                Path(cmd[-1]).write_bytes(b"ID3fake-mp3-data")
-                return FakeProc()
+        # 8. extract_audio_clip picks lowest-height stream (360p) & runs ffmpeg cleanly
+        ffmpeg_cmds: list[list[str]] = []
 
-            monkeypatch.setattr(watch_mod.shutil, "which", lambda _: "/usr/bin/ffmpeg")
-            monkeypatch.setattr(watch_mod.subprocess, "run", fake_run)
+        class FakeProc:
+            returncode = 0
+            stderr = ""
 
-            clip = await client.call_tool(
-                "extract_audio_clip",
-                {
-                    "series_id": 866,
-                    "episode_number": 1,
-                    "start_time": "12:19",
-                    "duration_sec": 10,
-                    "translation_type": "raw",
-                },
-            )
-            assert Path(clip.data["path"]).is_file()
-            assert clip.data["bytes"] == len(b"ID3fake-mp3-data")
-            assert clip.data["start_time"] == "12:19"
-            # Verify it selected the lowest-bandwidth 360p stream for -vn extraction
-            assert any("360.mp4" in arg for arg in ffmpeg_cmds[-1])
+        def fake_run(cmd: list[str], **_: Any) -> FakeProc:
+            ffmpeg_cmds.append(list(cmd))
+            Path(cmd[-1]).write_bytes(b"ID3fake-mp3-data")
+            return FakeProc()
+
+        monkeypatch.setattr(watch_mod.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+        monkeypatch.setattr(watch_mod.subprocess, "run", fake_run)
+
+        clip = await svc.extract_audio_clip(
+            series_id=866,
+            episode_number=1,
+            start_time="12:19",
+            duration_sec=10,
+            translation_type="raw",
+        )
+        assert Path(clip["path"]).is_file()
+        assert clip["bytes"] == len(b"ID3fake-mp3-data")
+        assert clip["start_time"] == "12:19"
+        # Verify it selected the lowest-bandwidth 360p stream for -vn extraction
+        assert any("360.mp4" in arg for arg in ffmpeg_cmds[-1])
     finally:
         await store.close()

@@ -21,9 +21,9 @@ from typing import Any, Literal
 import httpx
 import pysubs2
 
-from anime365_mcp.anime365_client import Anime365Client, Translation, parse_main_episode_int
-from anime365_mcp.config import Settings
-from anime365_mcp.db import Store
+from anime365_cli.anime365_client import Anime365Client, Translation, parse_main_episode_int
+from anime365_cli.config import Settings
+from anime365_cli.db import Store
 
 ANISKIP_BASE = "https://api.aniskip.com/v2/skip-times"
 
@@ -786,6 +786,7 @@ class SubtitleEngine:
         back_field: str = "Back",
         tags: list[str] | None = None,
         include_media: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Create a sentence-mining Anki card via AnkiConnect (optional ffmpeg audio/frame)."""
         doc = await self.store.get_subtitle_doc(translation_id)
@@ -824,7 +825,7 @@ class SubtitleEngine:
         audio_tag = ""
         image_tag = ""
         media_note: str | None = None
-        if include_media:
+        if include_media and not dry_run:
             if not shutil.which("ffmpeg"):
                 media_note = "ffmpeg not found on PATH; created text-only card."
             elif not self.a365.has_token:
@@ -870,8 +871,20 @@ class SubtitleEngine:
             "modelName": model_name,
             "fields": {front_field: front_html, back_field: back_html},
             "options": {"allowDuplicate": False},
-            "tags": list(dict.fromkeys(["anime365-mcp", *(tags or [])])),
+            "tags": list(dict.fromkeys(["anime365", *(tags or [])])),
         }
+        if dry_run:
+            return {
+                "dry_run": True,
+                "deck_name": deck_name,
+                "model_name": model_name,
+                "fields": note_payload["fields"],
+                "tags": note_payload["tags"],
+                "sentence": chosen["text"],
+                "translation": secondary_text,
+                "timestamp": ts_label,
+                "would_include_media": include_media,
+            }
         note_id = await self._ankiconnect("addNote", {"note": note_payload})
         return {
             "note_id": note_id,

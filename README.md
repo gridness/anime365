@@ -1,103 +1,84 @@
-# anime365-mcp
+# anime365
 
-Unified **Anime365 (Smotret-Anime)** + **AniList** MCP server, headless bidirectional 3-way sync daemon, and public subtitle/immersion toolkit built with **Python 3.15**, **uv**, and **FastMCP**.
+AI-first **Anime365 (Smotret-Anime)** + **AniList** CLI, headless 2-way 3-way-merge sync daemon, and public subtitle/immersion toolkit built with **Python 3.15**, **Typer**, **platformdirs**, and **uv**.
 
 ## Highlights
 
-- **19 task-oriented MCP tools** across AniList GraphQL v2 and Anime365 OpenAPI 3.0.3 (`smotret-anime.{app,co,org}`).
-- **Headless 2-way 3-way-merge sync** between Anime365's Personal List REST API (`/api/me/anime-list`) and AniList (`MediaListCollection` / `SaveMediaListEntry`) — unlocks automatic AniList sync for **Apple TV (`Ichime`)**, **Safari**, **Jellyfin/Emby (`anime365-sidecar`)**, and **Frame Player 2**, with **zero Anime365 paid subscription required**.
-- **Public subtitle & immersion engine** powered by `pysubs2` + local SQLite **FTS5**: fetches public `.ass`/`.vtt` (`subJa`, `subEn`, `subRu`) anonymously, pairs dual-language dialogue aligned on BD/TV releases, ranks your AniList `PLANNING` backlog for Anki `i+1` comprehension via `AnkiConnect`, searches quotes offline across completed shows, and mines Anki cards.
-- **Watchability & Release Radar**: cross-joins AniList tags/scores/relations with real Anime365 dub/fansub/Blu-ray coverage, empirical studio release lag ETAs, and missing-sequel audits.
-- **API-safe by construction**: adaptive `aiolimiter` throttling respecting AniList's `X-RateLimit-Limit` (including degraded `30 req/min`), local incremental catalog ID mirror (`afterId`), `Fribb/anime-lists` + split-entry overrides, `http2=False` + `follow_redirects=False` token guard, and OS Keychain storage (`keyring`).
+- **AI-first contract:** compact JSON on `stdout` by default (ready for `jq`/`python3` pipes), `--text` for humans, `--pretty` for indented JSON, structured JSON errors on `stderr` with semantic exit codes (`2` usage, `3` not found, `4` auth, `5` rate-limit/network), and `anime365 schema` introspection.
+- **Bundled Agent Skill:** ships `skills/anime365/SKILL.md` directly inside the wheel — install into Antigravity (`~/.agents/skills`), Claude (`~/.claude/skills`), or Codex (`~/.codex/skills`) via `anime365 skill install`.
+- **Headless 2-way 3-way-merge sync:** syncs Anime365's Personal List API (`/api/me/anime-list`) and AniList (`MediaListCollection` / `SaveMediaListEntry`) with **zero Anime365 paid subscription required**.
+- **Public subtitle & immersion engine:** `pysubs2` + local SQLite **FTS5** (instant offline `anime365 subs quotes` in ~60 ms), dual-sub pairing, Anki `i+1` backlog ranking, and `AnkiConnect` sentence mining.
+- **Composable media workflows:** `anime365 play` auto-falls back past fake-1080p/360p embeds and launches IINA/mpv/browser; `anime365 stream-url` prints bare signed URLs for `ffmpeg` frame/audio pipelines without dumping tokens into LLM context; `anime365 clip` cuts short MP3s directly.
+- **OS-native storage:** uses `platformdirs` (`~/Library/Application Support/anime365`, `~/Library/Caches/anime365`, `~/Library/Logs/anime365` on macOS) and OS Keychain (`keyring`).
 
 ## Install
 
 ```bash
-uv tool install git+https://github.com/gridness/anime365-mcp
+# Latest GitHub Release wheel (recommended) or directly from Git:
+uv tool install git+https://github.com/gridness/anime365
+
+# Install the bundled Agent Skill (Antigravity / Claude / Codex):
+anime365 skill install
+anime365 skill status --text
 ```
 
-Update later:
+Upgrade later:
 
 ```bash
-uv tool upgrade anime365-mcp
+uv tool upgrade anime365-cli
+anime365 skill install
 ```
 
-## Authentication (Optional for Public Tools, Stored in OS Keychain)
+## Authentication (Optional for Public Commands, Stored in OS Keychain)
 
-Most read, search, watchability, subtitle, quote-search, and franchise-audit tools work **without an Anime365 subscription** (and even with just a public AniList username).
+Search, profiles, episode releases, watchability, public subtitles, offline quote search, and franchise audits work **without an Anime365 paid subscription** (and even with just a public AniList username).
 
 ```bash
-# 1. AniList OAuth (Implicit Grant -> local loopback http://127.0.0.1:47365/callback)
-anime365-mcp auth anilist
-
-# Or read-only public AniList username (no OAuth):
-anime365-mcp auth anilist --username your_anilist_name
+# 1. AniList OAuth (local loopback http://127.0.0.1:47365/callback)
+anime365 auth anilist
+# Or public AniList username (read-only):
+anime365 auth anilist --username your_anilist_name
 
 # 2. Anime365 (free account unlocks /api/me/anime-list & 2-way sync; premium adds streams)
-anime365-mcp auth anime365
-# Or with email/password:
-anime365-mcp auth anime365 --email you@example.com
+anime365 auth anime365
 
-# Check token health, JWT expiry, mirror & SQLite cache:
-anime365-mcp auth status
+# Check auth health, JWT expiry, active mirror, and local SQLite cache:
+anime365 status --text
 ```
 
-Environment variable overrides (for headless/CI use): `ANIME365_ACCESS_TOKEN`, `ANILIST_ACCESS_TOKEN`, `ANILIST_USERNAME`, `ANIME365_APP_ID`, `ANILIST_CLIENT_ID`, `ANIME365_MIRRORS`, `ANKICONNECT_URL`, `ANIME365_MCP_DATA_DIR`.
+Environment overrides: `ANIME365_ACCESS_TOKEN`, `ANILIST_ACCESS_TOKEN`, `ANILIST_USERNAME`, `ANIME365_APP_ID`, `ANILIST_CLIENT_ID`, `ANIME365_MIRRORS`, `ANKICONNECT_URL`, `ANIME365_DATA_DIR`, `ANIME365_CACHE_DIR`, `ANIME365_LOG_DIR`.
 
-## MCP Client Configuration (Antigravity / Claude / Codex)
+## Commands
 
-Add to `~/.gemini/config/mcp_config.json` (or your MCP client config):
+| Command | Purpose |
+| :--- | :--- |
+| `anime365 search "<query>"` | Unified search across AniList & Anime365 with resolved IDs and personal status |
+| `anime365 show "<query>" [--ep N]` | Full anime profile, or grouped dubs/fansubs/BD/`watch_url`/AniSkip for one episode |
+| `anime365 play "<query>" --ep N --player iina` | Resolve best stream/subs (with 1080p fallback) and launch IINA, mpv, or browser |
+| `anime365 stream-url --a365 ID --ep N --lowest` | Print bare signed stream URL(s) for `ffmpeg` / shell pipelines |
+| `anime365 clip --a365 ID --ep N --at MM:SS` | Extract a short MP3 dialogue clip via `ffmpeg` |
+| `anime365 lists --source merged --summary` | Inspect AniList, Anime365, `watch_next`, grouped sync diffs, or `--stats` |
+| `anime365 sync --dry-run \| --apply` | 3-way merge bidirectional sync (dry-run by default) |
+| `anime365 update --a365 ID --status ...` | Atomically update/delete one anime across both platforms (`--notes-file -` supported) |
+| `anime365 subs get \| index \| quotes \| difficulty` | Public `.ass`/`.vtt` dialogue, FTS5 indexing, ~60 ms offline quote search, Anki `i+1` ranking |
+| `anime365 plan watchable \| radar \| audit` | Backlog watchability, 3-stage ongoing radar with studio ETAs, missing-sequel audit |
+| `anime365 prefs list \| get \| set \| delete` | Global and per-show preferred dub/fansub studio, quality (`bd`), and min height |
+| `anime365 anki mine --tid ID --at MM:SS` | Push sentence-mining card (+ optional audio/frame) to `AnkiConnect` |
+| `anime365 index refresh` | Incrementally mirror Anime365 catalog IDs (`afterId`) + `Fribb/anime-lists` |
+| `anime365 skill status \| install \| uninstall \| print` | Manage the bundled `SKILL.md` across agent homes |
+| `anime365 schema [--command NAME]` | Emit machine-readable CLI schema and exit codes |
+| `anime365 daemon` / `anime365 launchd install` | Continuous headless 2-way sync loop / macOS `launchd` LaunchAgent |
 
-```json
-{
-  "mcpServers": {
-    "anime365": {
-      "command": "/Users/<you>/.local/bin/anime365-mcp"
-    }
-  }
-}
-```
+## Exit Codes
 
-Or run over Streamable HTTP:
-
-```bash
-anime365-mcp serve --transport http --host 127.0.0.1 --port 8765
-```
-
-## Headless 2-Way Sync Daemon (macOS `launchd`)
-
-```bash
-# Preview diffs first (no writes):
-anime365-mcp sync --dry-run --refresh-index
-
-# Install background launchd agent syncing every 10 minutes:
-anime365-mcp launchd install --interval 600
-anime365-mcp launchd status
-```
-
-## MCP Tools (19)
-
-| Category | Tool | Description |
-| :--- | :--- | :--- |
-| **Setup** | `status` | Auth health, AniList JWT expiry countdown, rate-limit budget, SQLite cache stats |
-| | `refresh_catalog_index` | Incrementally mirror Anime365 ~30k series IDs (`afterId`) + `Fribb/anime-lists` |
-| **Discovery** | `search_anime` | Unified search across AniList & Anime365 with resolved cross-platform IDs |
-| | `get_anime` | Full profile: AniList metadata/tags/relations/recs + Anime365 episodes/BD coverage + list states |
-| | `get_episode_releases` | Grouped dubs/fansubs/subJa, BD/TV, resolution, public `.ass`/`.vtt` URLs, AniSkip OP/ED |
-| **Lists & Sync** | `get_my_lists` | AniList lists, Anime365 My List, `/api/me/watch-next`, or merged side-by-side diff |
-| | `update_watch_progress` | Atomic update/delete across both AniList (`scoreRaw`) and Anime365 |
-| | `manage_studio_preferences` | Global & per-show preferred dub/fansub studio, quality (`bd`), and min resolution |
-| | `sync_lists` | 3-way merge bidirectional sync with `dry_run` preview and conflict policies |
-| **Planners** | `find_watchable` | Cross-join AniList `PLANNING`/`CURRENT` (tags/score/eps) with real Anime365 dub/BD/binge readiness |
-| | `release_radar` | 3-stage ongoing pipeline (`JP Aired → RAW/EN → Preferred Studio`), studio lag ETAs, recent drops, BD alerts |
-| | `audit_franchise` | Walk AniList `relations` on watched shows to find missing sequels/movies/OVAs + Anime365 availability |
-| | `get_watch_stats` | AniList personal statistics (genres, tags, studios, hours, score curve) + local preferences |
-| **Subtitles & Anki** | `get_episode_subtitles` | Fetch & clean public `.ass`/`.vtt` (`pysubs2`), dual-sub pairing, timestamp/line windowing |
-| | `index_subtitles` | Batch-index public subtitles from shows or AniList lists into local SQLite FTS5 |
-| | `search_quotes` | Instant offline SQLite FTS5 quote search (filterable by language or `COMPLETED` shows) |
-| | `analyze_immersion_difficulty` | Measure `subJa`/`subEn` difficulty or rank AniList `PLANNING` for Anki `i+1` (~92% known) |
-| | `mine_anki_card` | Push sentence-mining card (+ optional `ffmpeg` audio/frame) to local `AnkiConnect` |
-| **Playback** | `resolve_stream_or_play` | Watch URL, public subs, AniSkip, multipart `stream[].urls`, and safe IINA/mpv/browser launch |
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Success |
+| `1` | General / upstream API error |
+| `2` | Usage or validation error (do not retry) |
+| `3` | Resource not found (do not retry) |
+| `4` | Missing or rejected credentials (`anime365 auth ...`) |
+| `5` | Rate-limited or transient network error (retry with backoff) |
 
 ## Development
 

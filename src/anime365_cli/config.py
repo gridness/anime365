@@ -5,7 +5,7 @@
 # distributed with this file, You can obtain one at
 # https://github.com/gridness/kplnc/blob/main/LICENSE.
 
-"""Configuration, paths, and Keychain/environment secret management."""
+"""Configuration, Apple/OS-native platformdirs paths, and Keychain/env secrets."""
 
 from __future__ import annotations
 
@@ -20,10 +20,11 @@ from typing import Any
 
 import keyring
 from keyring.errors import KeyringError
-from platformdirs import user_data_dir
+from platformdirs import user_cache_dir, user_data_dir, user_log_dir
 
-from anime365_mcp import __version__
+from anime365_cli import __version__
 
+APP_NAME = "anime365"
 DEFAULT_ANIME365_APP_ID = "app-4c9306f4ea1658d12d8db70c"
 DEFAULT_ANILIST_CLIENT_ID = "61515"
 DEFAULT_ANILIST_REDIRECT_URI = "http://127.0.0.1:47365/callback"
@@ -34,7 +35,7 @@ DEFAULT_ANIME365_MIRRORS: tuple[str, ...] = (
     "https://smotret-anime.online/api",
 )
 DEFAULT_ANKICONNECT_URL = "http://127.0.0.1:8765"
-KEYRING_SERVICE = "anime365-mcp"
+KEYRING_SERVICE = "anime365"
 KEYRING_ANIME365_TOKEN = "anime365_access_token"
 KEYRING_ANILIST_TOKEN = "anilist_access_token"
 
@@ -83,15 +84,28 @@ def inspect_jwt_expiry(token: str | None) -> dict[str, Any]:
     }
 
 
+def default_data_dir() -> Path:
+    env_dir = os.environ.get("ANIME365_DATA_DIR")
+    return Path(env_dir).expanduser() if env_dir else Path(user_data_dir(APP_NAME))
+
+
+def default_cache_dir() -> Path:
+    env_dir = os.environ.get("ANIME365_CACHE_DIR")
+    return Path(env_dir).expanduser() if env_dir else Path(user_cache_dir(APP_NAME))
+
+
+def default_log_dir() -> Path:
+    env_dir = os.environ.get("ANIME365_LOG_DIR")
+    return Path(env_dir).expanduser() if env_dir else Path(user_log_dir(APP_NAME))
+
+
 @dataclass(slots=True)
 class Settings:
-    """Runtime settings with OS Keychain + env-var secret resolution."""
+    """Runtime settings with platformdirs paths and OS Keychain / env secret resolution."""
 
-    data_dir: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("ANIME365_MCP_DATA_DIR") or user_data_dir("anime365-mcp", "gridness")
-        )
-    )
+    data_dir: Path | None = None
+    cache_dir: Path | None = None
+    log_dir: Path | None = None
     anime365_app_id: str = field(
         default_factory=lambda: os.environ.get("ANIME365_APP_ID") or DEFAULT_ANIME365_APP_ID
     )
@@ -109,31 +123,57 @@ class Settings:
     ankiconnect_url: str = field(
         default_factory=lambda: os.environ.get("ANKICONNECT_URL") or DEFAULT_ANKICONNECT_URL
     )
-    user_agent: str = field(default_factory=lambda: f"anime365-mcp/{__version__}")
+    user_agent: str = field(default_factory=lambda: f"anime365-cli/{__version__}")
     use_keyring: bool = field(
         default_factory=lambda: (
-            os.environ.get("ANIME365_MCP_NO_KEYRING", "").lower() not in {"1", "true", "yes"}
+            os.environ.get("ANIME365_NO_KEYRING", "").lower() not in {"1", "true", "yes"}
         )
     )
     _anime365_token_override: str | None = field(default=None, repr=False)
     _anilist_token_override: str | None = field(default=None, repr=False)
     _anilist_username_override: str | None = field(default=None, repr=False)
 
+    def __post_init__(self) -> None:
+        custom_data = self.data_dir is not None
+        if self.data_dir is None:
+            self.data_dir = default_data_dir()
+        if self.cache_dir is None:
+            self.cache_dir = self.data_dir if custom_data else default_cache_dir()
+        if self.log_dir is None:
+            self.log_dir = self.data_dir if custom_data else default_log_dir()
+
     @property
     def db_path(self) -> Path:
+        assert self.data_dir is not None
         return self.data_dir / "state.db"
 
     @property
-    def subs_dir(self) -> Path:
-        return self.data_dir / "subtitles"
-
-    @property
     def config_path(self) -> Path:
+        assert self.data_dir is not None
         return self.data_dir / "config.json"
 
+    @property
+    def subs_dir(self) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / "subtitles"
+
+    @property
+    def clips_dir(self) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / "clips"
+
+    @property
+    def daemon_log_path(self) -> Path:
+        assert self.log_dir is not None
+        return self.log_dir / "sync-daemon.log"
+
     def ensure_dirs(self) -> None:
+        assert self.data_dir is not None and self.cache_dir is not None and self.log_dir is not None
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.subs_dir.mkdir(parents=True, exist_ok=True)
+        self.clips_dir.mkdir(parents=True, exist_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
 
     def load_config_json(self) -> dict[str, Any]:
         if not self.config_path.exists():

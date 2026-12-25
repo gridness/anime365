@@ -9,16 +9,15 @@
 
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 
 import httpx
 import pytest
 import respx
 
-from anime365_mcp.anilist_client import ANILIST_ENDPOINT
-from anime365_mcp.cli import _cmd_auth_anilist, _cmd_auth_anime365, _extract_pasted_token
-from anime365_mcp.config import Settings
+from anime365_cli.anilist_client import ANILIST_ENDPOINT
+from anime365_cli.cli import _auth_anilist_impl, _auth_anime365_impl, _extract_pasted_token
+from anime365_cli.config import Settings
 
 
 class MemorySettings(Settings):
@@ -75,13 +74,11 @@ async def test_auth_anime365_email_and_password(tmp_path: Path) -> None:
         )
     )
 
-    args = argparse.Namespace(
-        logout=False,
-        token=None,
+    rc = await _auth_anime365_impl(
         email="user@example.com",
         password="secret-password",
+        settings=cfg,
     )
-    rc = await _cmd_auth_anime365(args, settings=cfg)
     assert rc == 0
     assert cfg.saved_secrets["anime365"] == "fresh_tok_42"
     assert login_route.called
@@ -109,8 +106,7 @@ async def test_auth_anime365_interactive_email_password(
         )
     )
 
-    args = argparse.Namespace(logout=False, token=None, email=None, password=None)
-    rc = await _cmd_auth_anime365(args, settings=cfg)
+    rc = await _auth_anime365_impl(settings=cfg)
     assert rc == 0
     assert cfg.saved_secrets["anime365"] == "interactive_tok"
 
@@ -126,13 +122,10 @@ async def test_auth_anime365_token_json_and_rejects_guest(tmp_path: Path) -> Non
         )
     )
 
-    args = argparse.Namespace(
-        logout=False,
+    rc = await _auth_anime365_impl(
         token='{"data":{"access_token":"bad_tok"}}',
-        email=None,
-        password=None,
+        settings=cfg,
     )
-    rc = await _cmd_auth_anime365(args, settings=cfg)
     assert rc == 1
     assert "anime365" not in cfg.saved_secrets
 
@@ -157,14 +150,7 @@ async def test_auth_anilist_token_saves_viewer_and_username(tmp_path: Path) -> N
         )
     )
 
-    args = argparse.Namespace(
-        logout=False,
-        username=None,
-        token="test-anilist-jwt",
-        client_id=None,
-        oauth=False,
-    )
-    rc = await _cmd_auth_anilist(args, settings=cfg)
+    rc = await _auth_anilist_impl(token="test-anilist-jwt", settings=cfg)
     assert rc == 0
     assert cfg.saved_secrets["anilist"] == "test-anilist-jwt"
     assert cfg.get_anilist_username() == "gridness"

@@ -5,7 +5,7 @@
 # distributed with this file, You can obtain one at
 # https://github.com/gridness/kplnc/blob/main/LICENSE.
 
-"""Tests for HTTP clients (respx), token safety, and FastMCP server tool wiring."""
+"""Tests for HTTP clients (respx), token safety, and Anime365Service wiring."""
 
 from __future__ import annotations
 
@@ -14,14 +14,13 @@ from pathlib import Path
 import httpx
 import pytest
 import respx
-from fastmcp import Client
 
-from anime365_mcp.anilist_client import ANILIST_ENDPOINT, AniListClient
-from anime365_mcp.anime365_client import Anime365Client
-from anime365_mcp.config import Settings
-from anime365_mcp.db import Store
-from anime365_mcp.runtime import AppContext
-from anime365_mcp.server import create_server
+from anime365_cli.anilist_client import ANILIST_ENDPOINT, AniListClient
+from anime365_cli.anime365_client import Anime365Client
+from anime365_cli.config import Settings
+from anime365_cli.db import Store
+from anime365_cli.runtime import AppContext
+from anime365_cli.service import Anime365Service, ValidationError
 
 
 @pytest.mark.asyncio
@@ -131,7 +130,7 @@ async def test_anime365_client_public_subs_never_leak_token_and_upsert_handles_4
 
 
 @pytest.mark.asyncio
-async def test_fastmcp_server_registers_all_20_tools_and_executes_locally(tmp_path: Path) -> None:
+async def test_service_layer_executes_locally_and_validates_inputs(tmp_path: Path) -> None:
     settings = Settings(
         data_dir=tmp_path,
         use_keyring=False,
@@ -140,70 +139,39 @@ async def test_fastmcp_server_registers_all_20_tools_and_executes_locally(tmp_pa
     )
     store = Store(settings.db_path)
     ctx = AppContext(settings=settings, store=store)
-    mcp = create_server(ctx)
+    svc = Anime365Service(ctx)
 
     try:
-        async with Client(mcp) as client:
-            tools = await client.list_tools()
-            names = {t.name for t in tools}
-            expected = {
-                "status",
-                "refresh_catalog_index",
-                "search_anime",
-                "get_anime",
-                "get_episode_releases",
-                "get_my_lists",
-                "update_watch_progress",
-                "manage_studio_preferences",
-                "sync_lists",
-                "find_watchable",
-                "release_radar",
-                "audit_franchise",
-                "get_watch_stats",
-                "get_episode_subtitles",
-                "index_subtitles",
-                "search_quotes",
-                "analyze_immersion_difficulty",
-                "mine_anki_card",
-                "resolve_stream_or_play",
-                "extract_audio_clip",
-            }
-            assert names == expected
+        st = await svc.status()
+        assert "anime365" in st and "anilist" in st and "paths" in st
+        assert "recent_sync_events" not in st
 
-            # Verify local tools run cleanly end-to-end through FastMCP.
-            st = await client.call_tool("status", {})
-            assert "anime365" in st.data and "anilist" in st.data
-            assert "recent_sync_events" not in st.data
+        st_audit = await svc.status(include_audit=True)
+        assert "recent_sync_events" in st_audit
 
-            st_audit = await client.call_tool("status", {"include_audit": True})
-            assert "recent_sync_events" in st_audit.data
+        saved = await svc.manage_studio_preferences(
+            action="set",
+            scope="global",
+            translation_type="subRu",
+            author_pattern="YakuSub",
+            quality_type="bd",
+            min_height=1080,
+        )
+        assert saved["saved"]["author_pattern"] == "YakuSub"
 
-            saved = await client.call_tool(
-                "manage_studio_preferences",
-                {
-                    "action": "set",
-                    "scope": "global",
-                    "translation_type": "subRu",
-                    "author_pattern": "YakuSub",
-                    "quality_type": "bd",
-                    "min_height": 1080,
-                },
+        listed = await svc.manage_studio_preferences(action="list")
+        assert len(listed["preferences"]) == 1
+
+        quotes = await svc.search_quotes(query="nonexistent")
+        assert quotes["total"] == 0
+        assert "series" in quotes and "translations" in quotes
+
+        # Invalid studio pref scope raises ValidationError (exit code 2).
+        with pytest.raises(ValidationError, match="Invalid scope") as exc_info:
+            await svc.manage_studio_preferences(
+                action="set", scope="154587", translation_type="subRu"
             )
-            assert saved.data["saved"]["author_pattern"] == "YakuSub"
-
-            listed = await client.call_tool("manage_studio_preferences", {"action": "list"})
-            assert len(listed.data["preferences"]) == 1
-
-            quotes = await client.call_tool("search_quotes", {"query": "nonexistent"})
-            assert quotes.data["total"] == 0
-            assert "series" in quotes.data and "translations" in quotes.data
-
-            # Invalid studio pref scope is rejected cleanly.
-            with pytest.raises(Exception, match="Invalid scope"):
-                await client.call_tool(
-                    "manage_studio_preferences",
-                    {"action": "set", "scope": "154587", "translation_type": "subRu"},
-                )
+        assert exc_info.value.exit_code == 2
     finally:
         await ctx.aclose()
 

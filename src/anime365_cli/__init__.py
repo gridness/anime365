@@ -5,6 +5,6 @@
 # distributed with this file, You can obtain one at
 # https://github.com/gridness/kplnc/blob/main/LICENSE.
 
-"""Unified Anime365 (Smotret-Anime) and AniList MCP server and sync toolkit."""
+"""AI-first Anime365 (Smotret-Anime) and AniList CLI, 2-way sync daemon, and subtitle toolkit."""
 
 __version__ = "0.1.3"  # x-release-please-version

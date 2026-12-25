@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.1.0)"
+        description: "Release version without leading v (e.g. 0.2.0)"
         required: true
 
 permissions:
@@ -74,17 +74,22 @@ jobs:
         run: |
           uv run python - <<'PY'
           import os
+          import re
           import tomllib
           from pathlib import Path
-          import anime365_mcp
+          import anime365_cli
 
           expected = os.environ["EXPECTED"]
           pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
           pkg_ver = pyproject["project"]["version"]
-          mod_ver = anime365_mcp.__version__
-          if pkg_ver != expected or mod_ver != expected:
+          mod_ver = anime365_cli.__version__
+          skill_text = Path("skills/anime365/SKILL.md").read_text(encoding="utf-8")
+          m = re.search(r'^\s*version:\s*"([^"]+)"', skill_text, re.MULTILINE)
+          skill_ver = m.group(1) if m else None
+          if pkg_ver != expected or mod_ver != expected or skill_ver != expected:
               raise SystemExit(
-                  f"Version mismatch: pyproject={pkg_ver}, __version__={mod_ver}, expected={expected}"
+                  f"Version mismatch: pyproject={pkg_ver}, __version__={mod_ver}, "
+                  f"skill={skill_ver}, expected={expected}"
               )
           print(f"Verified version {expected}")
           PY
@@ -94,10 +99,24 @@ jobs:
           uv run ruff check .
           uv run pytest
 
-      - name: Build distribution artifacts
+      - name: Build and verify distribution artifacts
         run: |
           rm -rf dist
           uv build
+          uv run python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = list(Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+              assert "anime365_cli/skills/anime365/SKILL.md" in names, "Bundled SKILL.md missing"
+              meta_name = next(n for n in names if n.endswith("/METADATA"))
+              meta_text = zf.read(meta_name).decode("utf-8")
+              assert "fastmcp" not in meta_text.lower(), "fastmcp must not be in wheel metadata"
+          print(f"Verified wheel {wheels[0].name}")
+          PY
           (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
           ls -la dist
 
@@ -110,6 +129,6 @@ jobs:
             gh release upload "${TAG}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --clobber
           else
             gh release create "${TAG}" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
-              --title "anime365-mcp ${TAG}" \
+              --title "anime365 ${TAG}" \
               --generate-notes
           fi

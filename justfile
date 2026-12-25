@@ -5,19 +5,23 @@ default:
 
 # Sync dependencies with uv
 sync:
-    uv sync
+    uv sync --dev
 
-# Run the MCP server over stdio
-run:
-    uv run anime365-mcp
-
-# Show authentication and cache status
+# Show authentication, mirror, paths, and SQLite cache status
 status:
-    uv run anime365-mcp auth status
+    uv run anime365 status --text
 
 # Run one-shot dry-run bidirectional sync
 sync-preview:
-    uv run anime365-mcp sync --dry-run
+    uv run anime365 sync --dry-run
+
+# Install bundled Agent Skill into ~/.agents/skills/anime365
+skill-install:
+    uv run anime365 skill install --text
+
+# Install local editable build as global uv tool
+install-local:
+    uv tool install --force --editable .
 
 # Run unit tests
 test *args:

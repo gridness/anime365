@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -285,6 +286,23 @@ class Store:
         )
         await self.conn.commit()
 
+    async def get_meta_json(self, key: str) -> dict[str, Any] | None:
+        raw = await self.get_meta(key)
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
+    async def set_meta_json(self, key: str, value: dict[str, Any]) -> None:
+        await self.set_meta(key, json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+    @property
+    def is_open(self) -> bool:
+        return self._conn is not None
+
     # ----- Series Index -----
 
     async def upsert_series_batch(self, rows: list[dict[str, Any]]) -> int:
@@ -389,9 +407,7 @@ class Store:
                         result[aid] = d
         return result
 
-    async def lookup_series_bulk_by_id(
-        self, series_ids: list[int]
-    ) -> dict[int, dict[str, Any]]:
+    async def lookup_series_bulk_by_id(self, series_ids: list[int]) -> dict[int, dict[str, Any]]:
         if not series_ids:
             return {}
         result: dict[int, dict[str, Any]] = {}
@@ -1006,3 +1022,101 @@ class Store:
             for r in await cur.fetchall():
                 meta[str(r["key"])] = str(r["value"])
         return {"counts": counts, "meta": meta, "db_path": str(self.db_path)}
+
+
+def search_quotes_sync(
+    db_path: Path,
+    query: str,
+    *,
+    lang: str | None = None,
+    series_ids: list[int] | None = None,
+    anilist_ids: list[int] | None = None,
+    limit: int = 25,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Fast stdlib-only offline FTS5 search without initializing async/HTTP layers."""
+    clean_query = query.strip()
+    if not clean_query or not db_path.is_file():
+        return {"total": 0, "offset": offset, "limit": limit, "has_more": False, "matches": []}
+
+    extra_clauses: list[str] = []
+    extra_params: list[Any] = []
+    if lang:
+        extra_clauses.append("d.lang = ?")
+        extra_params.append(lang)
+    if series_ids:
+        ph = ",".join("?" for _ in series_ids)
+        extra_clauses.append(f"d.series_id IN ({ph})")
+        extra_params.extend(series_ids)
+    if anilist_ids:
+        ph = ",".join("?" for _ in anilist_ids)
+        extra_clauses.append(f"d.anilist_id IN ({ph})")
+        extra_params.extend(anilist_ids)
+
+    where_sql = " AND ".join(["subtitle_fts MATCH ?", *extra_clauses])
+    count_sql = f"""
+        SELECT COUNT(*)
+        FROM subtitle_fts f
+        JOIN subtitle_lines l ON l.id = f.rowid
+        JOIN subtitle_docs d ON d.translation_id = l.translation_id
+        WHERE {where_sql}
+    """
+    data_sql = f"""
+        SELECT
+            l.translation_id, l.line_index, l.start_ms, l.end_ms, l.text,
+            d.series_id, d.anilist_id, d.episode_id, d.episode_int,
+            d.lang, d.quality_type, d.authors,
+            s.title_romaji, s.title_ru, s.title_en,
+            bm25(subtitle_fts) AS rank_score
+        FROM subtitle_fts f
+        JOIN subtitle_lines l ON l.id = f.rowid
+        JOIN subtitle_docs d ON d.translation_id = l.translation_id
+        LEFT JOIN series_index s ON s.series_id = d.series_id
+        WHERE {where_sql}
+        ORDER BY rank_score ASC
+        LIMIT ? OFFSET ?
+    """
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+
+        def _run(fts_q: str) -> tuple[int, list[dict[str, Any]]]:
+            params = [fts_q, *extra_params]
+            row = conn.execute(count_sql, params).fetchone()
+            cnt = int(row[0]) if row else 0
+            rows = [dict(r) for r in conn.execute(data_sql, [*params, limit, offset]).fetchall()]
+            return cnt, rows
+
+        try:
+            total, matches = _run(clean_query)
+        except sqlite3.OperationalError:
+            escaped = _escape_fts5_literal(clean_query)
+            if not escaped:
+                return {
+                    "total": 0,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": False,
+                    "matches": [],
+                }
+            try:
+                total, matches = _run(escaped)
+            except sqlite3.OperationalError:
+                return {
+                    "total": 0,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": False,
+                    "matches": [],
+                }
+    finally:
+        conn.close()
+
+    return {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(matches) < total,
+        "matches": matches,
+    }

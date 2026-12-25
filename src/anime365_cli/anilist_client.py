@@ -10,16 +10,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from aiolimiter import AsyncLimiter
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 
-from anime365_mcp.config import Settings
+from anime365_cli.config import Settings
+
+if TYPE_CHECKING:
+    from anime365_cli.db import Store
 
 ANILIST_ENDPOINT = "https://graphql.anilist.co"
+VIEWER_CACHE_TTL_SECONDS = 900
 
 MEDIA_CARD_FIELDS = """
     id
@@ -108,10 +114,12 @@ class AniListClient:
         self,
         settings: Settings,
         *,
+        store: Store | None = None,
         http_client: httpx.AsyncClient | None = None,
         initial_rate_limit: int = 28,
     ) -> None:
         self.settings = settings
+        self._store = store
         self._owns_http = http_client is None
         self._http = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(25.0, connect=10.0),
@@ -123,6 +131,43 @@ class AniListClient:
         self._last_reset: int | None = None
         self._token_override: str | None = None
         self._viewer_cache: tuple[str, dict[str, Any]] | None = None
+        self._hydrated = False
+
+    @staticmethod
+    def _token_fp(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+    async def hydrate_state(self) -> None:
+        if self._hydrated or self._store is None or not self._store.is_open:
+            return
+        self._hydrated = True
+        rl = await self._store.get_meta_json("anilist_rate_limit")
+        if rl:
+            reset_ep = rl.get("reset_epoch")
+            lim = rl.get("limit_per_min")
+            if isinstance(lim, int) and lim >= 10 and lim != self._last_limit:
+                self._last_limit = lim
+                self._limiter = AsyncLimiter(max(lim - 2, 5), 60.0)
+            if isinstance(reset_ep, int) and reset_ep > int(time.time()):
+                self._last_reset = reset_ep
+                rem = rl.get("remaining")
+                if isinstance(rem, int):
+                    self._last_remaining = rem
+
+    async def _persist_rate_limit(self) -> None:
+        if self._store is None or not self._store.is_open:
+            return
+        try:
+            await self._store.set_meta_json(
+                "anilist_rate_limit",
+                {
+                    "limit_per_min": self._last_limit,
+                    "remaining": self._last_remaining,
+                    "reset_epoch": self._last_reset,
+                },
+            )
+        except Exception:
+            return
 
     def set_token(self, token: str | None) -> None:
         self._token_override = token
@@ -174,9 +219,10 @@ class AniListClient:
         if require_auth and not token:
             raise AniListError(
                 "AniList OAuth token is required for this operation. "
-                "Run `anime365-mcp auth anilist` or set ANILIST_ACCESS_TOKEN.",
+                "Run `anime365 auth anilist` or set ANILIST_ACCESS_TOKEN.",
                 status_code=401,
             )
+        await self.hydrate_state()
 
         headers = {
             "Content-Type": "application/json",
@@ -207,6 +253,7 @@ class AniListClient:
                 async with self._limiter:
                     resp = await self._http.post(ANILIST_ENDPOINT, json=payload, headers=headers)
                 self._adapt_rate_limit(resp.headers)
+                await self._persist_rate_limit()
 
                 if resp.status_code == 429:
                     retry_after_raw = resp.headers.get("retry-after")
@@ -275,6 +322,17 @@ class AniListClient:
             and self._viewer_cache[0] == token
         ):
             return self._viewer_cache[1]
+        if not force_refresh and token and self._store is not None and self._store.is_open:
+            cached = await self._store.get_meta_json("anilist_viewer_cache")
+            if (
+                cached
+                and cached.get("token_fp") == self._token_fp(token)
+                and int(time.time()) - int(cached.get("cached_at") or 0) < VIEWER_CACHE_TTL_SECONDS
+                and isinstance(cached.get("viewer"), dict)
+            ):
+                viewer = cached["viewer"]
+                self._viewer_cache = (token, viewer)
+                return viewer
         query = """
         query {
             Viewer {
@@ -294,6 +352,16 @@ class AniListClient:
             raise AniListError("Unable to resolve authenticated AniList Viewer.", status_code=401)
         if token:
             self._viewer_cache = (token, viewer)
+            if self._store is not None and self._store.is_open:
+                with contextlib.suppress(Exception):
+                    await self._store.set_meta_json(
+                        "anilist_viewer_cache",
+                        {
+                            "token_fp": self._token_fp(token),
+                            "viewer": viewer,
+                            "cached_at": int(time.time()),
+                        },
+                    )
         return viewer
 
     async def resolve_user_identity(
@@ -309,8 +377,8 @@ class AniListClient:
         if configured:
             return None, configured
         raise AniListError(
-            "No AniList account configured. Run `anime365-mcp auth anilist`, "
-            "pass `anilist_username`, or set ANILIST_USERNAME.",
+            "No AniList account configured. Run `anime365 auth anilist`, "
+            "pass `--anilist-user`, or set ANILIST_USERNAME.",
             status_code=401,
         )
 

@@ -16,10 +16,11 @@
   ],
   "packages": {
     ".": {
-      "package-name": "anime365-mcp",
+      "package-name": "anime365-cli",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
-        { "type": "generic", "path": "src/anime365_mcp/__init__.py" }
+        { "type": "generic", "path": "src/anime365_cli/__init__.py" },
+        { "type": "generic", "path": "skills/anime365/SKILL.md" }
       ]
     }
   }

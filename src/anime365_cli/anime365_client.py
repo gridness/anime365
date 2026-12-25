@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urljoin
 
 import httpx
@@ -18,7 +18,10 @@ from anime365._core import absolutize, parse_payload
 from anime365.errors import Anime365Error, Anime365NetworkError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from anime365_mcp.config import Settings
+from anime365_cli.config import Settings
+
+if TYPE_CHECKING:
+    from anime365_cli.db import Store
 
 NON_PROGRESS_EPISODE_TYPES = frozenset({"preview", "opening", "ending", "menu", "bonus"})
 PersonalListStatus = Literal["planned", "watching", "completed", "on_hold", "dropped"]
@@ -235,9 +238,11 @@ class Anime365Client:
         self,
         settings: Settings,
         *,
+        store: Store | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = settings
+        self._store = store
         self._owns_http = http_client is None
         self._token_override: str | None = None
         # Disable HTTP/2 (avoids CDN stalls) and automatic redirects (protects access_token).
@@ -247,13 +252,40 @@ class Anime365Client:
             timeout=httpx.Timeout(25.0, connect=10.0),
             headers={"User-Agent": settings.user_agent},
         )
-        self._sdk = AsyncAnime365(
-            base_url=list(settings.anime365_mirrors),
-            app=settings.anime365_app_id,
-            access_token=settings.get_anime365_token(),
-            user_agent=settings.user_agent,
+        self._sdk = self._build_sdk(list(settings.anime365_mirrors))
+
+    def _build_sdk(self, mirrors: list[str]) -> AsyncAnime365:
+        token = (
+            self._token_override
+            if self._token_override is not None
+            else self.settings.get_anime365_token()
+        )
+        return AsyncAnime365(
+            base_url=mirrors,
+            app=self.settings.anime365_app_id,
+            access_token=token or None,
+            user_agent=self.settings.user_agent,
             client=self._http,
         )
+
+    async def hydrate_mirror(self) -> None:
+        if self._store is None or not self._store.is_open:
+            return
+        saved = await self._store.get_meta("anime365_active_mirror")
+        if not saved:
+            return
+        mirrors = list(self.settings.anime365_mirrors)
+        if saved in mirrors and mirrors[0] != saved:
+            reordered = [saved, *(m for m in mirrors if m != saved)]
+            self._sdk = self._build_sdk(reordered)
+
+    async def persist_mirror(self) -> None:
+        if self._store is None or not self._store.is_open:
+            return
+        try:
+            await self._store.set_meta("anime365_active_mirror", self.active_api_url)
+        except Exception:
+            return
 
     @property
     def active_api_url(self) -> str:
@@ -280,6 +312,7 @@ class Anime365Client:
         return bool(self._sdk.access_token)
 
     async def aclose(self) -> None:
+        await self.persist_mirror()
         await self._sdk.aclose()
         if self._owns_http:
             await self._http.aclose()
@@ -289,7 +322,7 @@ class Anime365Client:
         if not self._sdk.access_token:
             raise Anime365Error(
                 401,
-                "Anime365 access_token is not configured. Run `anime365-mcp auth anime365` "
+                "Anime365 access_token is not configured. Run `anime365 auth anime365` "
                 "or set ANIME365_ACCESS_TOKEN.",
             )
         return self._sdk.access_token
@@ -308,7 +341,7 @@ class Anime365Client:
             raise Anime365Error(
                 401,
                 "Anime365 rejected access_token (isLogined=false). "
-                "Re-authenticate with `anime365-mcp auth anime365`.",
+                "Re-authenticate with `anime365 auth anime365`.",
             )
         return user
 

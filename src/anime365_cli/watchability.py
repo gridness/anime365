@@ -22,12 +22,12 @@ from typing import Any, Literal
 
 from rapidfuzz import fuzz
 
-from anime365_mcp.anilist_client import AniListClient
-from anime365_mcp.anime365_client import Anime365Client, Series, Translation, parse_main_episode_int
-from anime365_mcp.config import Settings
-from anime365_mcp.db import Store
-from anime365_mcp.resolver import IdResolver
-from anime365_mcp.subtitles import SubtitleEngine, format_ms, parse_timestamp_to_ms
+from anime365_cli.anilist_client import AniListClient
+from anime365_cli.anime365_client import Anime365Client, Series, Translation, parse_main_episode_int
+from anime365_cli.config import Settings
+from anime365_cli.db import Store
+from anime365_cli.resolver import IdResolver
+from anime365_cli.subtitles import SubtitleEngine, format_ms, parse_timestamp_to_ms
 
 CACHE_TTL_AIRING = 15 * 60
 CACHE_TTL_FINISHED_BD = 7 * 86400
@@ -906,7 +906,7 @@ class WatchabilityEngine:
             "missing_installments": candidates,
         }
 
-    async def _pick_episode_translation(
+    async def _rank_episode_translations(
         self,
         *,
         series_id: int,
@@ -917,8 +917,8 @@ class WatchabilityEngine:
         author_pattern: str | None = None,
         quality_type: str | None = None,
         use_studio_pref: bool = True,
-    ) -> tuple[Any, list[Translation], Translation]:
-        """Resolve episode and choose best matching translation."""
+    ) -> tuple[Any, list[Translation], list[Translation]]:
+        """Resolve episode and return ranked matching translations (best first)."""
         series = await self.a365.get_series_by_id(series_id)
         ep = next(
             (e for e in (series.episodes or []) if parse_main_episode_int(e) == episode_number),
@@ -928,48 +928,67 @@ class WatchabilityEngine:
             raise ValueError(f"Episode {episode_number} not found in series {series_id}.")
 
         translations = await self.a365.get_translations_for_episodes([int(ep.id)])
-        chosen: Translation | None = None
 
         if translation_id is not None:
             chosen = next((t for t in translations if int(t.id) == translation_id), None)
             if chosen is None:
                 chosen = await self.a365.get_translation_by_id(translation_id)
-        else:
-            pref = (
-                await self.store.resolve_studio_pref(anilist_id=anilist_id, series_id=series_id)
-                if use_studio_pref
-                else None
-            )
-            use_type, use_author, use_qual, _ = _merge_studio_pref(
-                pref,
-                translation_type=translation_type,
-                author_pattern=author_pattern,
-                quality_type=quality_type,
-            )
+            return ep, translations, [chosen]
 
-            filtered = [
-                t
-                for t in translations
-                if t.is_active != 0
-                and (not use_type or t.type == use_type)
-                and (not use_qual or t.quality_type == use_qual)
-                and _author_matches(t, use_author)
-            ]
-            if not filtered and use_studio_pref:
-                filtered = [t for t in translations if t.is_active != 0]
-            filtered.sort(
-                key=lambda t: (
-                    1 if t.quality_type == "bd" else 0,
-                    int(t.height or 0),
-                    int(t.priority or 0),
-                ),
-                reverse=True,
-            )
-            chosen = filtered[0] if filtered else None
+        pref = (
+            await self.store.resolve_studio_pref(anilist_id=anilist_id, series_id=series_id)
+            if use_studio_pref
+            else None
+        )
+        use_type, use_author, use_qual, _ = _merge_studio_pref(
+            pref,
+            translation_type=translation_type,
+            author_pattern=author_pattern,
+            quality_type=quality_type,
+        )
 
-        if chosen is None:
+        filtered = [
+            t
+            for t in translations
+            if t.is_active != 0
+            and (not use_type or t.type == use_type)
+            and (not use_qual or t.quality_type == use_qual)
+            and _author_matches(t, use_author)
+        ]
+        if not filtered and use_studio_pref:
+            filtered = [t for t in translations if t.is_active != 0]
+        filtered.sort(
+            key=lambda t: (
+                1 if t.quality_type == "bd" else 0,
+                int(t.height or 0),
+                int(t.priority or 0),
+            ),
+            reverse=True,
+        )
+        if not filtered:
             raise ValueError(f"No active translation found for episode {episode_number}.")
-        return ep, translations, chosen
+        return ep, translations, filtered
+
+    async def _fetch_embed_info(self, tid: int) -> tuple[dict[str, Any] | None, str | None]:
+        try:
+            embed = await self.a365.get_translation_embed(tid)
+            # Keep exact order of multipart stream[].urls (sequential segments, not mirrors).
+            return {
+                "embed_url": embed.embed_url,
+                "subtitles_url": embed.subtitles_url,
+                "subtitles_vtt_url": embed.subtitles_vtt_url,
+                "streams": [
+                    {
+                        "height": s.height,
+                        "segment_count": len(s.urls),
+                        "is_multipart": len(s.urls) > 1,
+                        "urls": s.urls,
+                    }
+                    for s in (embed.stream or [])
+                ],
+            }, None
+        except Exception as exc:
+            return None, str(exc)
 
     async def resolve_stream_or_play(
         self,
@@ -982,12 +1001,13 @@ class WatchabilityEngine:
         translation_type: str | None = None,
         author_pattern: str | None = None,
         quality_type: str | None = None,
+        min_height: int | None = None,
         secondary_sub_lang: Literal["subRu", "subEn", "subJa", "subUk"] | None = None,
         launch_player: Literal["none", "iina", "mpv", "browser"] = "none",
         include_streams: Literal["none", "best", "all"] = "none",
     ) -> dict[str, Any]:
         """Resolve watch URL, subtitles, AniSkip, optional stream, and safe local playback."""
-        ep, translations, chosen = await self._pick_episode_translation(
+        ep, translations, candidates = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
             anilist_id=anilist_id,
@@ -997,8 +1017,60 @@ class WatchabilityEngine:
             quality_type=quality_type,
             use_studio_pref=True,
         )
-
+        chosen = candidates[0]
         tid = int(chosen.id)
+
+        stream_info: dict[str, Any] | None = None
+        stream_error: str | None = None
+        fallback_from: dict[str, Any] | None = None
+        need_embed = launch_player in {"iina", "mpv"} or include_streams != "none"
+
+        if self.a365.has_token and need_embed:
+            stream_info, stream_error = await self._fetch_embed_info(tid)
+
+            # Guard against misleading Anime365 metadata (e.g. BD listed as 1080p, embed only 360p).
+            def _max_h(info: dict[str, Any] | None) -> int:
+                streams = (info or {}).get("streams") or []
+                return max((int(s["height"] or 0) for s in streams), default=0)
+
+            desired_min_h = (
+                min_height
+                if min_height is not None
+                else (720 if int(chosen.height or 0) >= 720 else None)
+            )
+            cur_max_h = _max_h(stream_info)
+            if (
+                translation_id is None
+                and desired_min_h is not None
+                and cur_max_h < desired_min_h
+                and len(candidates) > 1
+            ):
+                best_cand = chosen
+                best_info = stream_info
+                best_err = stream_error
+                best_h = cur_max_h
+                for alt in candidates[1:5]:
+                    if alt.type != chosen.type:
+                        continue
+                    alt_info, alt_err = await self._fetch_embed_info(int(alt.id))
+                    alt_h = _max_h(alt_info)
+                    if alt_h > best_h:
+                        best_cand, best_info, best_err, best_h = alt, alt_info, alt_err, alt_h
+                        if alt_h >= desired_min_h:
+                            break
+                if int(best_cand.id) != tid:
+                    fallback_from = {
+                        "translation_id": tid,
+                        "quality_type": chosen.quality_type,
+                        "authors": chosen.authors_summary,
+                        "declared_height": chosen.height,
+                        "actual_max_height": cur_max_h,
+                    }
+                    chosen = best_cand
+                    tid = int(chosen.id)
+                    stream_info = best_info
+                    stream_error = best_err
+
         is_softsub = bool(chosen.type and chosen.type.startswith("sub"))
 
         # Download local .ass/.vtt subtitle(s) if requested for player launch.
@@ -1037,30 +1109,6 @@ class WatchabilityEngine:
                 sec_raw = sec_doc.get("raw_path")
                 if sec_raw and str(sec_raw) != primary_sub_path and Path(str(sec_raw)).is_file():
                     secondary_sub_path = str(sec_raw)
-
-        stream_info: dict[str, Any] | None = None
-        stream_error: str | None = None
-        need_embed = launch_player in {"iina", "mpv"} or include_streams != "none"
-        if self.a365.has_token and need_embed:
-            try:
-                embed = await self.a365.get_translation_embed(tid)
-                # Keep exact order of multipart stream[].urls (sequential segments, not mirrors).
-                stream_info = {
-                    "embed_url": embed.embed_url,
-                    "subtitles_url": embed.subtitles_url,
-                    "subtitles_vtt_url": embed.subtitles_vtt_url,
-                    "streams": [
-                        {
-                            "height": s.height,
-                            "segment_count": len(s.urls),
-                            "is_multipart": len(s.urls) > 1,
-                            "urls": s.urls,
-                        }
-                        for s in (embed.stream or [])
-                    ],
-                }
-            except Exception as exc:
-                stream_error = str(exc)
 
         aniskip = await self.subtitles.get_aniskip_times(mal_id, episode_number) if mal_id else []
 
@@ -1156,6 +1204,9 @@ class WatchabilityEngine:
                     ),
                 }
 
+        if fallback_from:
+            launched["fallback_from"] = fallback_from
+
         return {
             "series_id": series_id,
             "episode_id": int(ep.id),
@@ -1174,6 +1225,66 @@ class WatchabilityEngine:
             "stream_error": stream_error,
             "aniskip": aniskip,
             "playback": launched,
+        }
+
+    async def get_stream_url(
+        self,
+        *,
+        series_id: int,
+        episode_number: int,
+        anilist_id: int | None = None,
+        translation_id: int | None = None,
+        translation_type: str | None = "raw",
+        author_pattern: str | None = None,
+        quality_type: str | None = None,
+        lowest: bool = False,
+        allow_multipart: bool = False,
+    ) -> dict[str, Any]:
+        """Return direct stream URL(s) for piping into ffmpeg/mpv without polluting LLM context."""
+        if not self.a365.has_token:
+            raise RuntimeError("Anime365 premium access_token is required for direct stream URLs.")
+
+        _, _, candidates = await self._rank_episode_translations(
+            series_id=series_id,
+            episode_number=episode_number,
+            anilist_id=anilist_id,
+            translation_id=translation_id,
+            translation_type=translation_type if translation_id is None else None,
+            author_pattern=author_pattern,
+            quality_type=quality_type,
+            use_studio_pref=False,
+        )
+        chosen = candidates[0]
+        tid = int(chosen.id)
+        embed = await self.a365.get_translation_embed(tid)
+        all_streams = [s for s in (embed.stream or []) if s.urls]
+        if not all_streams:
+            raise RuntimeError(
+                f"No stream available for translation {tid} (requires Anime365 premium)."
+            )
+        streams = all_streams if allow_multipart else [s for s in all_streams if len(s.urls) == 1]
+        if not streams:
+            raise ValueError(
+                f"Translation {tid} only has multipart streams; pass --allow-multipart "
+                "to output all segment URLs."
+            )
+        picked = (
+            min(streams, key=lambda s: int(s.height or 9999))
+            if lowest
+            else max(streams, key=lambda s: int(s.height or 0))
+        )
+        return {
+            "url": picked.urls[0],
+            "urls": picked.urls,
+            "height": picked.height,
+            "multipart": len(picked.urls) > 1,
+            "segment_count": len(picked.urls),
+            "series_id": series_id,
+            "episode_number": episode_number,
+            "translation_id": tid,
+            "type": chosen.type,
+            "quality_type": chosen.quality_type,
+            "authors": chosen.authors_summary,
         }
 
     async def extract_audio_clip(
@@ -1200,7 +1311,7 @@ class WatchabilityEngine:
         start_s = max(0.0, start_ms / 1000.0)
         dur = max(1.0, min(60.0, float(duration_sec)))
 
-        _, _, chosen = await self._pick_episode_translation(
+        _, _, candidates = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
             anilist_id=anilist_id,
@@ -1210,6 +1321,7 @@ class WatchabilityEngine:
             quality_type=quality_type,
             use_studio_pref=False,
         )
+        chosen = candidates[0]
 
         tid = int(chosen.id)
         embed = await self.a365.get_translation_embed(tid)
@@ -1227,7 +1339,7 @@ class WatchabilityEngine:
             out_file = Path(output_path).expanduser().resolve()
             out_file.parent.mkdir(parents=True, exist_ok=True)
         else:
-            clips_dir = self.settings.data_dir / "clips"
+            clips_dir = self.settings.clips_dir
             clips_dir.mkdir(parents=True, exist_ok=True)
             out_file = clips_dir / f"s{series_id}_e{episode_number}_t{tid}_{start_ms}ms.mp3"
 

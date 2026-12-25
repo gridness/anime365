@@ -13,15 +13,15 @@ import uuid
 from collections import Counter
 from typing import Any, Literal
 
-from anime365_mcp.anilist_client import AniListClient
-from anime365_mcp.anime365_client import (
+from anime365_cli.anilist_client import AniListClient
+from anime365_cli.anime365_client import (
     Anime365Client,
     AnimeListEntry,
     PersonalListReadStatus,
     PersonalListStatus,
 )
-from anime365_mcp.db import Store
-from anime365_mcp.resolver import IdResolver
+from anime365_cli.db import Store
+from anime365_cli.resolver import IdResolver
 
 ConflictPolicy = Literal["higher_progress", "anilist_wins", "anime365_wins", "manual"]
 
@@ -614,6 +614,7 @@ class SyncEngine:
         custom_lists: list[str] | None = None,
         delete: bool = False,
         target: Literal["both", "anilist", "anime365"] = "both",
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Atomically update or delete a show across both AniList and Anime365."""
         resolved = await self.resolver.resolve(
@@ -643,8 +644,8 @@ class SyncEngine:
             )
         if not do_al and not do_a365:
             raise ValueError(
-                "Neither AniList nor Anime365 is authenticated. Run `anime365-mcp auth anilist` "
-                "and/or `anime365-mcp auth anime365`."
+                "Neither AniList nor Anime365 is authenticated. Run `anime365 auth anilist` "
+                "and/or `anime365 auth anime365`."
             )
 
         # Normalize status accepted in either AniList or Anime365 vocabulary.
@@ -665,6 +666,44 @@ class SyncEngine:
                     "(CURRENT/PLANNING/COMPLETED/PAUSED/DROPPED/REPEATING) or Anime365 "
                     "(watching/planned/completed/on_hold/dropped)."
                 )
+
+        if dry_run:
+            a365_progress = progress + resolved.episode_offset if progress is not None else None
+            a365_score = al_score_to_a365(score_raw) if score_raw is not None else None
+            return {
+                "dry_run": True,
+                "resolved": resolved.to_dict(),
+                "delete": delete,
+                "planned": {
+                    "anilist": (
+                        {
+                            "anilist_id": resolved.anilist_id,
+                            "action": "delete" if delete else "save",
+                            "status": norm_al_status,
+                            "progress": progress,
+                            "score_raw": score_raw,
+                            "notes": notes,
+                            "repeat": repeat,
+                            "priority": priority,
+                            "custom_lists": custom_lists,
+                        }
+                        if do_al and resolved.anilist_id is not None
+                        else None
+                    ),
+                    "anime365": (
+                        {
+                            "series_id": resolved.series_id,
+                            "action": "delete" if delete else "upsert",
+                            "status": norm_a365_status,
+                            "episodes": a365_progress,
+                            "score": a365_score,
+                            "comment": notes,
+                        }
+                        if do_a365 and resolved.series_id is not None
+                        else None
+                    ),
+                },
+            }
 
         al_result: dict[str, Any] | None = None
         a365_result: dict[str, Any] | None = None
