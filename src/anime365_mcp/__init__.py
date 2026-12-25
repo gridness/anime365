@@ -7,4 +7,4 @@
 
 """Unified Anime365 (Smotret-Anime) and AniList MCP server and sync toolkit."""
 
-__version__ = "0.0.0"  # x-release-please-version
+__version__ = "0.1.0"  # x-release-please-version
