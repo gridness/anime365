@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0](https://github.com/gridness/anime365/compare/v0.1.3...v0.2.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* migrate to AI-first Typer CLI and bundled agent skill
+
+### Features
+
+* migrate to AI-first Typer CLI and bundled agent skill ([795466f](https://github.com/gridness/anime365/commit/795466f6b484714e6a0b6f386087350a375d9ede))
+
+
+### Documentation
+
+* **readme:** add Ask your agent install section and fix Linux log_dir test ([a453c93](https://github.com/gridness/anime365/commit/a453c9332ac8b1effd0c52fa1a45e50e99a2958c))
+
 ## [0.1.3](https://github.com/gridness/anime365-mcp/compare/v0.1.2...v0.1.3) (2026-12-25)
 
 
