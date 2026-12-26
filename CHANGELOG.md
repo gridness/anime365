@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.6](https://github.com/gridness/anime365/compare/v0.2.5...v0.2.6) (2026-12-26)
+
+
+### Features
+
+* **cli,skill:** add prefs filters, track duration, streams summary, text renderers, and contract gates ([6ac3d92](https://github.com/gridness/anime365/commit/6ac3d928fc835891412d8fbd77d1aeb10ac407a3))
+
 ## [0.2.5](https://github.com/gridness/anime365/compare/v0.2.4...v0.2.5) (2026-12-26)
 
 
