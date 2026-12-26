@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/gridness/anime365/compare/v0.2.1...v0.2.2) (2026-12-26)
+
+
+### Features
+
+* **prefs:** add per-episode studio prefs and progressive play fallback ([9ac2f24](https://github.com/gridness/anime365/commit/9ac2f2447a0341cf8d7a7ede20c29e1937557d2f))
+
 ## [0.2.1](https://github.com/gridness/anime365/compare/v0.2.0...v0.2.1) (2026-12-26)
 
 
