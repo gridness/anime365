@@ -1134,15 +1134,18 @@ def cmd_subs_quotes(
         # Fast stdlib-only path: bypasses httpx/anime365/pydantic/keyring imports (~60 ms).
         from anime365_cli.db import search_quotes_sync
 
-        res = search_quotes_sync(
-            _offline_db_path(),
-            query,
-            lang=lang,
-            series_ids=[a365] if a365 is not None else None,
-            anilist_ids=[al] if al is not None else None,
-            limit=limit,
-            offset=offset,
-        )
+        try:
+            res = search_quotes_sync(
+                _offline_db_path(),
+                query,
+                lang=lang,
+                series_ids=[a365] if a365 is not None else None,
+                anilist_ids=[al] if al is not None else None,
+                limit=limit,
+                offset=offset,
+            )
+        except Exception as exc:
+            emit_error(exc, text=text)
         if fmt == "compact":
             payload: dict[str, Any] = format_quotes_compact(res)
         else:

@@ -10,9 +10,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import time
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -169,153 +172,321 @@ def select_studio_pref(
     return by_key.get("global")
 
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-);
+class SchemaVersionError(RuntimeError):
+    """Raised when the SQLite database schema version is incompatible with this CLI."""
 
-CREATE TABLE IF NOT EXISTS series_index (
-    series_id INTEGER PRIMARY KEY,
-    anilist_id INTEGER,
-    mal_id INTEGER,
-    anidb_id INTEGER,
-    title_romaji TEXT,
-    title_ru TEXT,
-    title_en TEXT,
-    series_type TEXT,
-    episodes_count INTEGER,
-    is_airing INTEGER,
-    is_active INTEGER,
-    year INTEGER,
-    season TEXT,
-    url TEXT,
-    updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_series_anilist ON series_index(anilist_id);
-CREATE INDEX IF NOT EXISTS idx_series_mal ON series_index(mal_id);
-CREATE INDEX IF NOT EXISTS idx_series_anidb ON series_index(anidb_id);
 
-CREATE TABLE IF NOT EXISTS fribb_map (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    anilist_id INTEGER,
-    mal_id INTEGER,
-    anidb_id INTEGER,
-    tvdb_id INTEGER,
-    tmdb_id INTEGER,
-    kitsu_id INTEGER,
-    imdb_id TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_fribb_anilist ON fribb_map(anilist_id);
-CREATE INDEX IF NOT EXISTS idx_fribb_mal ON fribb_map(mal_id);
-CREATE INDEX IF NOT EXISTS idx_fribb_anidb ON fribb_map(anidb_id);
+@dataclass(frozen=True, slots=True)
+class Migration:
+    """Forward-only SQLite schema migration tracked via PRAGMA user_version.
 
-CREATE TABLE IF NOT EXISTS id_overrides (
-    anilist_id INTEGER PRIMARY KEY,
-    series_id INTEGER NOT NULL,
-    episode_offset INTEGER NOT NULL DEFAULT 0,
-    max_episodes INTEGER,
-    note TEXT,
-    updated_at INTEGER NOT NULL
-);
+    Each migration executes atomically inside ``BEGIN IMMEDIATE ... COMMIT``
+    together with ``PRAGMA user_version = <version>`` (no ``executescript()``).
+    Set ``disable_foreign_keys=True`` for SQLite 12-step table rebuilds; the
+    runner enforces ``PRAGMA foreign_key_check`` before committing and always
+    restores ``PRAGMA foreign_keys=ON`` afterwards.
+    """
 
-CREATE TABLE IF NOT EXISTS sync_baseline (
-    anilist_id INTEGER NOT NULL,
-    series_id INTEGER NOT NULL,
-    base_al_status TEXT,
-    base_al_progress INTEGER,
-    base_al_score_raw INTEGER,
-    base_al_updated_at INTEGER,
-    base_a365_status TEXT,
-    base_a365_episodes INTEGER,
-    base_a365_score INTEGER,
-    base_a365_updated_at TEXT,
-    last_synced_at INTEGER NOT NULL,
-    PRIMARY KEY (anilist_id, series_id)
-);
+    version: int
+    name: str
+    statements: tuple[str, ...] = ()
+    fn: Callable[[aiosqlite.Connection], Awaitable[None]] | None = None
+    disable_foreign_keys: bool = False
 
-CREATE TABLE IF NOT EXISTS sync_audit (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id TEXT NOT NULL,
-    anilist_id INTEGER,
-    series_id INTEGER,
-    action TEXT NOT NULL,
-    detail_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_sync_audit_run ON sync_audit(run_id);
 
-CREATE TABLE IF NOT EXISTS studio_prefs (
-    scope_key TEXT PRIMARY KEY,
-    translation_type TEXT,
-    author_pattern TEXT,
-    quality_type TEXT,
-    min_height INTEGER,
-    updated_at INTEGER NOT NULL
-);
+_V1_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS series_index (
+        series_id INTEGER PRIMARY KEY,
+        anilist_id INTEGER,
+        mal_id INTEGER,
+        anidb_id INTEGER,
+        title_romaji TEXT,
+        title_ru TEXT,
+        title_en TEXT,
+        series_type TEXT,
+        episodes_count INTEGER,
+        is_airing INTEGER,
+        is_active INTEGER,
+        year INTEGER,
+        season TEXT,
+        url TEXT,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_series_anilist ON series_index(anilist_id)",
+    "CREATE INDEX IF NOT EXISTS idx_series_mal ON series_index(mal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_series_anidb ON series_index(anidb_id)",
+    """
+    CREATE TABLE IF NOT EXISTS fribb_map (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        anilist_id INTEGER,
+        mal_id INTEGER,
+        anidb_id INTEGER,
+        tvdb_id INTEGER,
+        tmdb_id INTEGER,
+        kitsu_id INTEGER,
+        imdb_id TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_fribb_anilist ON fribb_map(anilist_id)",
+    "CREATE INDEX IF NOT EXISTS idx_fribb_mal ON fribb_map(mal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_fribb_anidb ON fribb_map(anidb_id)",
+    """
+    CREATE TABLE IF NOT EXISTS id_overrides (
+        anilist_id INTEGER PRIMARY KEY,
+        series_id INTEGER NOT NULL,
+        episode_offset INTEGER NOT NULL DEFAULT 0,
+        max_episodes INTEGER,
+        note TEXT,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sync_baseline (
+        anilist_id INTEGER NOT NULL,
+        series_id INTEGER NOT NULL,
+        base_al_status TEXT,
+        base_al_progress INTEGER,
+        base_al_score_raw INTEGER,
+        base_al_updated_at INTEGER,
+        base_a365_status TEXT,
+        base_a365_episodes INTEGER,
+        base_a365_score INTEGER,
+        base_a365_updated_at TEXT,
+        last_synced_at INTEGER NOT NULL,
+        PRIMARY KEY (anilist_id, series_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sync_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        anilist_id INTEGER,
+        series_id INTEGER,
+        action TEXT NOT NULL,
+        detail_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sync_audit_run ON sync_audit(run_id)",
+    """
+    CREATE TABLE IF NOT EXISTS studio_prefs (
+        scope_key TEXT PRIMARY KEY,
+        translation_type TEXT,
+        author_pattern TEXT,
+        quality_type TEXT,
+        min_height INTEGER,
+        updated_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS translation_cache (
+        series_id INTEGER PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        is_airing INTEGER NOT NULL DEFAULT 0,
+        checked_at INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS subtitle_docs (
+        translation_id INTEGER PRIMARY KEY,
+        series_id INTEGER NOT NULL,
+        anilist_id INTEGER,
+        episode_id INTEGER NOT NULL,
+        episode_int INTEGER,
+        lang TEXT NOT NULL,
+        quality_type TEXT,
+        authors TEXT,
+        line_count INTEGER NOT NULL,
+        char_count INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        raw_path TEXT,
+        indexed_at INTEGER NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sub_docs_series ON subtitle_docs(series_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sub_docs_anilist ON subtitle_docs(anilist_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sub_docs_lang ON subtitle_docs(lang)",
+    """
+    CREATE TABLE IF NOT EXISTS subtitle_lines (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        translation_id INTEGER NOT NULL
+            REFERENCES subtitle_docs(translation_id) ON DELETE CASCADE,
+        line_index INTEGER NOT NULL,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        style TEXT,
+        text TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sub_lines_trans_idx
+        ON subtitle_lines(translation_id, line_index)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sub_lines_trans_ms
+        ON subtitle_lines(translation_id, start_ms)
+    """,
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_fts USING fts5(
+        text,
+        content='subtitle_lines',
+        content_rowid='id',
+        tokenize='unicode61'
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS subtitle_lines_ai AFTER INSERT ON subtitle_lines BEGIN
+        INSERT INTO subtitle_fts(rowid, text) VALUES (new.id, new.text);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS subtitle_lines_ad AFTER DELETE ON subtitle_lines BEGIN
+        INSERT INTO subtitle_fts(subtitle_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS subtitle_lines_au AFTER UPDATE ON subtitle_lines BEGIN
+        INSERT INTO subtitle_fts(subtitle_fts, rowid, text) VALUES ('delete', old.id, old.text);
+        INSERT INTO subtitle_fts(rowid, text) VALUES (new.id, new.text);
+    END
+    """,
+)
 
-CREATE TABLE IF NOT EXISTS translation_cache (
-    series_id INTEGER PRIMARY KEY,
-    payload_json TEXT NOT NULL,
-    is_airing INTEGER NOT NULL DEFAULT 0,
-    checked_at INTEGER NOT NULL
-);
+SCHEMA_SQL = ";\n\n".join(stmt.strip() for stmt in _V1_STATEMENTS) + ";\n"
 
-CREATE TABLE IF NOT EXISTS subtitle_docs (
-    translation_id INTEGER PRIMARY KEY,
-    series_id INTEGER NOT NULL,
-    anilist_id INTEGER,
-    episode_id INTEGER NOT NULL,
-    episode_int INTEGER,
-    lang TEXT NOT NULL,
-    quality_type TEXT,
-    authors TEXT,
-    line_count INTEGER NOT NULL,
-    char_count INTEGER NOT NULL,
-    duration_ms INTEGER NOT NULL,
-    raw_path TEXT,
-    indexed_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_sub_docs_series ON subtitle_docs(series_id);
-CREATE INDEX IF NOT EXISTS idx_sub_docs_anilist ON subtitle_docs(anilist_id);
-CREATE INDEX IF NOT EXISTS idx_sub_docs_lang ON subtitle_docs(lang);
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(version=1, name="initial_schema", statements=_V1_STATEMENTS),
+)
+SCHEMA_VERSION: int = MIGRATIONS[-1].version
 
-CREATE TABLE IF NOT EXISTS subtitle_lines (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    translation_id INTEGER NOT NULL
-        REFERENCES subtitle_docs(translation_id) ON DELETE CASCADE,
-    line_index INTEGER NOT NULL,
-    start_ms INTEGER NOT NULL,
-    end_ms INTEGER NOT NULL,
-    style TEXT,
-    text TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_sub_lines_trans_idx
-    ON subtitle_lines(translation_id, line_index);
-CREATE INDEX IF NOT EXISTS idx_sub_lines_trans_ms
-    ON subtitle_lines(translation_id, start_ms);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_fts USING fts5(
-    text,
-    content='subtitle_lines',
-    content_rowid='id',
-    tokenize='unicode61'
-);
+def _validate_migrations(migrations: Sequence[Migration]) -> int:
+    if not migrations:
+        raise ValueError("MIGRATIONS must contain at least one migration.")
+    for expected, migration in enumerate(migrations, start=1):
+        if migration.version != expected:
+            raise ValueError(
+                f"Expected migration version {expected}, got {migration.version} "
+                f"({migration.name})."
+            )
+    return migrations[-1].version
 
-CREATE TRIGGER IF NOT EXISTS subtitle_lines_ai AFTER INSERT ON subtitle_lines BEGIN
-    INSERT INTO subtitle_fts(rowid, text) VALUES (new.id, new.text);
-END;
 
-CREATE TRIGGER IF NOT EXISTS subtitle_lines_ad AFTER DELETE ON subtitle_lines BEGIN
-    INSERT INTO subtitle_fts(subtitle_fts, rowid, text) VALUES ('delete', old.id, old.text);
-END;
+async def _read_user_version(conn: aiosqlite.Connection) -> int:
+    async with conn.execute("PRAGMA user_version;") as cur:
+        row = await cur.fetchone()
+        return int(row[0]) if row else 0
 
-CREATE TRIGGER IF NOT EXISTS subtitle_lines_au AFTER UPDATE ON subtitle_lines BEGIN
-    INSERT INTO subtitle_fts(subtitle_fts, rowid, text) VALUES ('delete', old.id, old.text);
-    INSERT INTO subtitle_fts(rowid, text) VALUES (new.id, new.text);
-END;
-"""
+
+async def _has_existing_tables(conn: aiosqlite.Connection) -> bool:
+    async with conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+    ) as cur:
+        return (await cur.fetchone()) is not None
+
+
+async def _backup_before_migration(
+    conn: aiosqlite.Connection,
+    db_path: Path,
+    from_version: int,
+) -> Path | None:
+    raw = str(db_path)
+    if raw == ":memory:" or raw.startswith("file:"):
+        return None
+    backup_path = db_path.with_name(f"{db_path.name}.bak-v{from_version}")
+    if backup_path.exists():
+        return backup_path
+    tmp_path = db_path.with_name(f"{db_path.name}.bak-v{from_version}.{os.getpid()}.{id(conn)}.tmp")
+    try:
+        dst = await aiosqlite.connect(tmp_path)
+        try:
+            await conn.backup(dst)
+        finally:
+            await dst.close()
+        if not backup_path.exists():
+            os.replace(tmp_path, backup_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return backup_path
+
+
+async def apply_migrations(
+    conn: aiosqlite.Connection,
+    db_path: Path,
+    migrations: Sequence[Migration] = MIGRATIONS,
+) -> int:
+    """Bring SQLite schema up to ``migrations[-1].version`` atomically.
+
+    - Fails fast with ``SchemaVersionError`` if the database is newer than the CLI.
+    - Creates a WAL-safe snapshot via SQLite Online Backup API before applying
+      post-baseline (v2+) upgrades to an existing database.
+    - Uses ``BEGIN IMMEDIATE`` + double-checked ``PRAGMA user_version`` so
+      concurrent CLI / daemon startups race safely.
+    """
+    target_version = _validate_migrations(migrations)
+    current = await _read_user_version(conn)
+    if current > target_version:
+        raise SchemaVersionError(
+            f"Database '{db_path}' has schema version {current}, "
+            f"newer than supported version {target_version}. Upgrade anime365-cli."
+        )
+    if current == target_version:
+        return current
+
+    pending = [m for m in migrations if m.version > current]
+    if await _has_existing_tables(conn) and any(m.version > 1 for m in pending):
+        await _backup_before_migration(conn, db_path, current)
+
+    for migration in pending:
+        if migration.disable_foreign_keys:
+            await conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            await conn.execute("BEGIN IMMEDIATE;")
+            in_tx = True
+            try:
+                live = await _read_user_version(conn)
+                if live > target_version:
+                    raise SchemaVersionError(
+                        f"Database '{db_path}' has schema version {live}, "
+                        f"newer than supported version {target_version}. Upgrade anime365-cli."
+                    )
+                if live >= migration.version:
+                    await conn.rollback()
+                    in_tx = False
+                    continue
+                for stmt in migration.statements:
+                    await conn.execute(stmt)
+                if migration.fn is not None:
+                    await migration.fn(conn)
+                if migration.disable_foreign_keys:
+                    async with conn.execute("PRAGMA foreign_key_check;") as cur:
+                        violations = await cur.fetchall()
+                    if violations:
+                        raise RuntimeError(
+                            f"Migration v{migration.version} ({migration.name}) "
+                            f"failed foreign_key_check with {len(violations)} violation(s)."
+                        )
+                await conn.execute(f"PRAGMA user_version = {migration.version};")
+                await conn.commit()
+                in_tx = False
+            except Exception:
+                if in_tx:
+                    await conn.rollback()
+                raise
+        finally:
+            if migration.disable_foreign_keys:
+                await conn.execute("PRAGMA foreign_keys=ON;")
+
+    return await _read_user_version(conn)
 
 
 def _now() -> int:
@@ -389,10 +560,11 @@ def _escape_fts5_literal(query: str) -> str:
 
 
 class Store:
-    """Async SQLite store shared across MCP tools and sync worker."""
+    """Async SQLite store shared across CLI commands and sync worker."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, migrations: Sequence[Migration] = MIGRATIONS) -> None:
         self.db_path = db_path
+        self._migrations: tuple[Migration, ...] = tuple(migrations)
         self._conn: aiosqlite.Connection | None = None
 
     async def open(self) -> None:
@@ -400,14 +572,20 @@ class Store:
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = await aiosqlite.connect(self.db_path)
-        conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA journal_mode=WAL;")
-        await conn.execute("PRAGMA synchronous=NORMAL;")
-        await conn.execute("PRAGMA busy_timeout=5000;")
-        await conn.execute("PRAGMA foreign_keys=ON;")
-        await conn.executescript(SCHEMA_SQL)
-        await conn.commit()
+        try:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA synchronous=NORMAL;")
+            await conn.execute("PRAGMA busy_timeout=5000;")
+            await conn.execute("PRAGMA foreign_keys=ON;")
+            await apply_migrations(conn, self.db_path, self._migrations)
+        except Exception:
+            await conn.close()
+            raise
         self._conn = conn
+
+    async def get_schema_version(self) -> int:
+        return await _read_user_version(self.conn)
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -1205,7 +1383,13 @@ class Store:
         async with self.conn.execute("SELECT key, value FROM meta") as cur:
             for r in await cur.fetchall():
                 meta[str(r["key"])] = str(r["value"])
-        return {"counts": counts, "meta": meta, "db_path": str(self.db_path)}
+        schema_version = await self.get_schema_version()
+        return {
+            "counts": counts,
+            "meta": meta,
+            "db_path": str(self.db_path),
+            "schema_version": schema_version,
+        }
 
 
 def search_quotes_sync(
@@ -1264,6 +1448,13 @@ def search_quotes_sync(
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
+        ver_row = conn.execute("PRAGMA user_version;").fetchone()
+        db_version = int(ver_row[0]) if ver_row else 0
+        if db_version > SCHEMA_VERSION:
+            raise SchemaVersionError(
+                f"Database '{db_path}' has schema version {db_version}, "
+                f"newer than supported version {SCHEMA_VERSION}. Upgrade anime365-cli."
+            )
 
         def _run(fts_q: str) -> tuple[int, list[dict[str, Any]]]:
             params = [fts_q, *extra_params]
