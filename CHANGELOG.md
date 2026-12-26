@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4](https://github.com/gridness/anime365/compare/v0.2.3...v0.2.4) (2026-12-26)
+
+
+### Bug Fixes
+
+* **client,cli:** handle PHP sparse-array dicts, 1000-row pagination, author matching, and DB/subtitle bugs ([418f776](https://github.com/gridness/anime365/commit/418f7768c089a04af431d254e0ee3f17df485e3b))
+
 ## [0.2.3](https://github.com/gridness/anime365/compare/v0.2.2...v0.2.3) (2026-12-26)
 
 
