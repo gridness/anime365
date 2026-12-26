@@ -1,6 +1,6 @@
 [project]
 name = "anime365-cli"
-version = "0.2.5"
+version = "0.2.6"
 description = "AI-first Anime365 (Smotret-Anime) and AniList CLI, 2-way sync daemon, public subtitle/FTS5 toolkit, and bundled agent skill"
 readme = "README.md"
 license = "LicenseRef-KPLNC-1.0"
