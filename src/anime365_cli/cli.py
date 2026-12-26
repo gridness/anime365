@@ -315,8 +315,14 @@ def cmd_show(
     """Get full anime profile, grouped episode releases (--ep), or author coverage (--coverage)."""
     if not any(v is not None for v in (query, al, a365, mal)):
         emit_error(ValueError("Provide a title query or one of --al, --a365, --mal."), text=text)
+    if full_scan and ep is not None:
+        emit_error(
+            ValueError("Specify either --ep or --coverage/--full-scan, not both."), text=text
+        )
     if ep is not None and coverage:
         emit_error(ValueError("Specify either --ep or --coverage, not both."), text=text)
+    if full_scan:
+        coverage = True
 
     if coverage:
         _run_service(
@@ -375,11 +381,15 @@ def cmd_show(
 @app.command("play")
 def cmd_play(
     query: Annotated[str | None, typer.Argument(help="Anime title query.")] = None,
-    ep: Annotated[int, typer.Option("--ep", help="Episode number to resolve/play.")] = 1,
+    ep: Annotated[
+        int | None, typer.Option("--ep", help="Episode number to resolve/play (default: 1).")
+    ] = None,
     al: Annotated[int | None, typer.Option("--al", help="AniList media ID.")] = None,
     a365: Annotated[int | None, typer.Option("--a365", help="Anime365 series ID.")] = None,
     mal: Annotated[int | None, typer.Option("--mal", help="MyAnimeList ID.")] = None,
-    tid: Annotated[int | None, typer.Option("--tid", help="Explicit translation ID.")] = None,
+    tid: Annotated[
+        int | None, typer.Option("--tid", help="Explicit translation ID (works standalone too).")
+    ] = None,
     tr_type: Annotated[
         str | None,
         typer.Option("--type", help="Preferred translation type (raw/subRu/voiceRu/subEn/subJa)."),
@@ -415,11 +425,22 @@ def cmd_play(
 ) -> None:
     """Resolve best translation/subs/AniSkip and optionally launch IINA, mpv, or browser."""
     if not any(v is not None for v in (query, al, a365, mal, tid)):
-        emit_error(ValueError("Provide a title query or one of --al, --a365, --mal."), text=text)
+        emit_error(
+            ValueError("Provide a title query or one of --al, --a365, --mal, --tid."), text=text
+        )
 
+    ep_num = (
+        ep
+        if ep is not None
+        else (
+            None
+            if tid is not None and not any(v is not None for v in (query, al, a365, mal))
+            else 1
+        )
+    )
     _run_service(
         lambda svc: svc.resolve_stream_or_play(
-            episode_number=ep,
+            episode_number=ep_num,
             anilist_id=al,
             series_id=a365,
             mal_id=mal,
@@ -441,11 +462,13 @@ def cmd_play(
 @app.command("stream-url")
 def cmd_stream_url(
     query: Annotated[str | None, typer.Argument(help="Anime title query.")] = None,
-    ep: Annotated[int, typer.Option("--ep", help="Episode number.")] = 1,
+    ep: Annotated[int | None, typer.Option("--ep", help="Episode number (default: 1).")] = None,
     al: Annotated[int | None, typer.Option("--al", help="AniList media ID.")] = None,
     a365: Annotated[int | None, typer.Option("--a365", help="Anime365 series ID.")] = None,
     mal: Annotated[int | None, typer.Option("--mal", help="MyAnimeList ID.")] = None,
-    tid: Annotated[int | None, typer.Option("--tid", help="Explicit translation ID.")] = None,
+    tid: Annotated[
+        int | None, typer.Option("--tid", help="Explicit translation ID (works standalone too).")
+    ] = None,
     tr_type: Annotated[
         str | None, typer.Option("--type", help="Translation type (default: raw).")
     ] = "raw",
@@ -470,12 +493,23 @@ def cmd_stream_url(
     pretty: PrettyOpt = False,
 ) -> None:
     """Print bare signed stream URL(s) for shell/ffmpeg pipelines without polluting LLM context."""
-    if not any(v is not None for v in (query, al, a365, mal)):
-        emit_error(ValueError("Provide a title query or one of --al, --a365, --mal."), text=False)
+    if not any(v is not None for v in (query, al, a365, mal, tid)):
+        emit_error(
+            ValueError("Provide a title query or one of --al, --a365, --mal, --tid."), text=False
+        )
 
+    ep_num = (
+        ep
+        if ep is not None
+        else (
+            None
+            if tid is not None and not any(v is not None for v in (query, al, a365, mal))
+            else 1
+        )
+    )
     res = _run_service(
         lambda svc: svc.get_stream_url(
-            episode_number=ep,
+            episode_number=ep_num,
             anilist_id=al,
             series_id=a365,
             mal_id=mal,
@@ -499,7 +533,7 @@ def cmd_stream_url(
 @app.command("clip")
 def cmd_clip(
     query: Annotated[str | None, typer.Argument(help="Anime title query.")] = None,
-    ep: Annotated[int, typer.Option("--ep", help="Episode number.")] = 1,
+    ep: Annotated[int | None, typer.Option("--ep", help="Episode number (default: 1).")] = None,
     at: Annotated[
         str, typer.Option("--at", help="Start timestamp (MM:SS, H:MM:SS, or seconds).")
     ] = "00:00",
@@ -509,7 +543,9 @@ def cmd_clip(
     al: Annotated[int | None, typer.Option("--al", help="AniList media ID.")] = None,
     a365: Annotated[int | None, typer.Option("--a365", help="Anime365 series ID.")] = None,
     mal: Annotated[int | None, typer.Option("--mal", help="MyAnimeList ID.")] = None,
-    tid: Annotated[int | None, typer.Option("--tid", help="Explicit translation ID.")] = None,
+    tid: Annotated[
+        int | None, typer.Option("--tid", help="Explicit translation ID (works standalone too).")
+    ] = None,
     tr_type: Annotated[
         str | None, typer.Option("--type", help="Audio track type (default: raw).")
     ] = "raw",
@@ -525,12 +561,23 @@ def cmd_clip(
     pretty: PrettyOpt = False,
 ) -> None:
     """Cut a short MP3 audio clip directly via ffmpeg without exposing stream URLs."""
-    if not any(v is not None for v in (query, al, a365, mal)):
-        emit_error(ValueError("Provide a title query or one of --al, --a365, --mal."), text=text)
+    if not any(v is not None for v in (query, al, a365, mal, tid)):
+        emit_error(
+            ValueError("Provide a title query or one of --al, --a365, --mal, --tid."), text=text
+        )
 
+    ep_num = (
+        ep
+        if ep is not None
+        else (
+            None
+            if tid is not None and not any(v is not None for v in (query, al, a365, mal))
+            else 1
+        )
+    )
     _run_service(
         lambda svc: svc.extract_audio_clip(
-            episode_number=ep,
+            episode_number=ep_num,
             start_time=at,
             duration_sec=duration,
             anilist_id=al,
@@ -551,7 +598,7 @@ def cmd_clip(
 @app.command("frames")
 def cmd_frames(
     query: Annotated[str | None, typer.Argument(help="Anime title query.")] = None,
-    ep: Annotated[int, typer.Option("--ep", help="Episode number.")] = 1,
+    ep: Annotated[int | None, typer.Option("--ep", help="Episode number (default: 1).")] = None,
     at: Annotated[
         str, typer.Option("--at", help="Start timestamp (MM:SS, H:MM:SS, or seconds).")
     ] = "00:00",
@@ -590,7 +637,9 @@ def cmd_frames(
     al: Annotated[int | None, typer.Option("--al", help="AniList media ID.")] = None,
     a365: Annotated[int | None, typer.Option("--a365", help="Anime365 series ID.")] = None,
     mal: Annotated[int | None, typer.Option("--mal", help="MyAnimeList ID.")] = None,
-    tid: Annotated[int | None, typer.Option("--tid", help="Explicit translation ID.")] = None,
+    tid: Annotated[
+        int | None, typer.Option("--tid", help="Explicit translation ID (works standalone too).")
+    ] = None,
     tr_type: Annotated[
         str | None, typer.Option("--type", help="Video track type (default: raw).")
     ] = "raw",
@@ -606,12 +655,23 @@ def cmd_frames(
     pretty: PrettyOpt = False,
 ) -> None:
     """Extract a tiled JPEG storyboard contact sheet or 1 high-res still via ffmpeg (0 URLs)."""
-    if not any(v is not None for v in (query, al, a365, mal)):
-        emit_error(ValueError("Provide a title query or one of --al, --a365, --mal."), text=text)
+    if not any(v is not None for v in (query, al, a365, mal, tid)):
+        emit_error(
+            ValueError("Provide a title query or one of --al, --a365, --mal, --tid."), text=text
+        )
 
+    ep_num = (
+        ep
+        if ep is not None
+        else (
+            None
+            if tid is not None and not any(v is not None for v in (query, al, a365, mal))
+            else 1
+        )
+    )
     _run_service(
         lambda svc: svc.extract_frames(
-            episode_number=ep,
+            episode_number=ep_num,
             start_time=at,
             duration_sec=duration,
             fps=fps,

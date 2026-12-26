@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote as url_quote
 
 import aiosqlite
 
@@ -79,6 +80,11 @@ def episode_intervals_span(intervals: list[tuple[int, int]]) -> int:
     return sum(hi - lo + 1 for lo, hi in intervals)
 
 
+def episode_intervals_min_span(intervals: list[tuple[int, int]], episode_number: int) -> int:
+    """Return width of the tightest interval containing `episode_number`."""
+    return min(hi - lo + 1 for lo, hi in intervals if lo <= episode_number <= hi)
+
+
 def parse_studio_scope(scope_key: str) -> tuple[str, int | None, list[tuple[int, int]] | None]:
     """Parse scope key into (kind, target_id, episode_intervals)."""
     raw = scope_key.strip()
@@ -137,8 +143,8 @@ def select_studio_pref(
         return None
 
     by_key: dict[str, dict[str, Any]] = {}
-    al_ep_hits: list[tuple[int, int, str, dict[str, Any]]] = []
-    a365_ep_hits: list[tuple[int, int, str, dict[str, Any]]] = []
+    al_ep_hits: list[tuple[int, int, int, str, dict[str, Any]]] = []
+    a365_ep_hits: list[tuple[int, int, int, str, dict[str, Any]]] = []
 
     for row in prefs:
         key = str(row.get("scope_key") or "")
@@ -151,19 +157,20 @@ def select_studio_pref(
             continue
         if intervals is None or not episode_intervals_contain(intervals, episode_number):
             continue
-        span = episode_intervals_span(intervals)
+        matched_span = episode_intervals_min_span(intervals, episode_number)
+        total_span = episode_intervals_span(intervals)
         updated = int(row.get("updated_at") or 0)
         if kind == "al" and anilist_id is not None and tid == anilist_id:
-            al_ep_hits.append((span, -updated, key, row))
+            al_ep_hits.append((matched_span, total_span, -updated, key, row))
         elif kind == "a365" and series_id is not None and tid == series_id:
-            a365_ep_hits.append((span, -updated, key, row))
+            a365_ep_hits.append((matched_span, total_span, -updated, key, row))
 
     if al_ep_hits:
-        al_ep_hits.sort(key=lambda item: (item[0], item[1], item[2]))
-        return al_ep_hits[0][3]
+        al_ep_hits.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        return al_ep_hits[0][4]
     if a365_ep_hits:
-        a365_ep_hits.sort(key=lambda item: (item[0], item[1], item[2]))
-        return a365_ep_hits[0][3]
+        a365_ep_hits.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        return a365_ep_hits[0][4]
 
     if anilist_id is not None and f"al:{anilist_id}" in by_key:
         return by_key[f"al:{anilist_id}"]
@@ -448,6 +455,8 @@ async def apply_migrations(
 
     for migration in pending:
         if migration.disable_foreign_keys:
+            if conn.in_transaction:
+                await conn.commit()
             await conn.execute("PRAGMA foreign_keys=OFF;")
         try:
             await conn.execute("BEGIN IMMEDIATE;")
@@ -574,9 +583,9 @@ class Store:
         conn = await aiosqlite.connect(self.db_path)
         try:
             conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA busy_timeout=5000;")
             await conn.execute("PRAGMA journal_mode=WAL;")
             await conn.execute("PRAGMA synchronous=NORMAL;")
-            await conn.execute("PRAGMA busy_timeout=5000;")
             await conn.execute("PRAGMA foreign_keys=ON;")
             await apply_migrations(conn, self.db_path, self._migrations)
         except Exception:
@@ -1162,65 +1171,69 @@ class Store:
     ) -> dict[str, Any]:
         char_count = sum(len(line["text"]) for line in lines)
         now = _now()
-        await self.conn.execute(
-            "DELETE FROM subtitle_lines WHERE translation_id = ?", (translation_id,)
-        )
-        await self.conn.execute(
-            """
-            INSERT INTO subtitle_docs(
-                translation_id, series_id, anilist_id, episode_id, episode_int,
-                lang, quality_type, authors, line_count, char_count, duration_ms,
-                raw_path, indexed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(translation_id) DO UPDATE SET
-                series_id=excluded.series_id,
-                anilist_id=excluded.anilist_id,
-                episode_id=excluded.episode_id,
-                episode_int=excluded.episode_int,
-                lang=excluded.lang,
-                quality_type=excluded.quality_type,
-                authors=excluded.authors,
-                line_count=excluded.line_count,
-                char_count=excluded.char_count,
-                duration_ms=excluded.duration_ms,
-                raw_path=excluded.raw_path,
-                indexed_at=excluded.indexed_at
-            """,
-            (
-                translation_id,
-                series_id,
-                anilist_id,
-                episode_id,
-                episode_int,
-                lang,
-                quality_type,
-                authors,
-                len(lines),
-                char_count,
-                duration_ms,
-                raw_path,
-                now,
-            ),
-        )
-        await self.conn.executemany(
-            """
-            INSERT INTO subtitle_lines(
-                translation_id, line_index, start_ms, end_ms, style, text
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            [
+        try:
+            await self.conn.execute(
+                "DELETE FROM subtitle_lines WHERE translation_id = ?", (translation_id,)
+            )
+            await self.conn.execute(
+                """
+                INSERT INTO subtitle_docs(
+                    translation_id, series_id, anilist_id, episode_id, episode_int,
+                    lang, quality_type, authors, line_count, char_count, duration_ms,
+                    raw_path, indexed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(translation_id) DO UPDATE SET
+                    series_id=excluded.series_id,
+                    anilist_id=excluded.anilist_id,
+                    episode_id=excluded.episode_id,
+                    episode_int=excluded.episode_int,
+                    lang=excluded.lang,
+                    quality_type=excluded.quality_type,
+                    authors=excluded.authors,
+                    line_count=excluded.line_count,
+                    char_count=excluded.char_count,
+                    duration_ms=excluded.duration_ms,
+                    raw_path=excluded.raw_path,
+                    indexed_at=excluded.indexed_at
+                """,
                 (
                     translation_id,
-                    idx,
-                    int(line["start_ms"]),
-                    int(line["end_ms"]),
-                    line.get("style"),
-                    line["text"],
-                )
-                for idx, line in enumerate(lines)
-            ],
-        )
-        await self.conn.commit()
+                    series_id,
+                    anilist_id,
+                    episode_id,
+                    episode_int,
+                    lang,
+                    quality_type,
+                    authors,
+                    len(lines),
+                    char_count,
+                    duration_ms,
+                    raw_path,
+                    now,
+                ),
+            )
+            await self.conn.executemany(
+                """
+                INSERT INTO subtitle_lines(
+                    translation_id, line_index, start_ms, end_ms, style, text
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        translation_id,
+                        idx,
+                        int(line["start_ms"]),
+                        int(line["end_ms"]),
+                        line.get("style"),
+                        line["text"],
+                    )
+                    for idx, line in enumerate(lines)
+                ],
+            )
+            await self.conn.commit()
+        except Exception:
+            await self.conn.rollback()
+            raise
         return {
             "translation_id": translation_id,
             "series_id": series_id,
@@ -1445,7 +1458,8 @@ def search_quotes_sync(
         LIMIT ? OFFSET ?
     """
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    db_uri = f"file:{url_quote(str(db_path.resolve()), safe='/\\:')}?mode=ro"
+    conn = sqlite3.connect(db_uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
         ver_row = conn.execute("PRAGMA user_version;").fetchone()

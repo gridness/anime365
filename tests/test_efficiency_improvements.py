@@ -302,7 +302,7 @@ async def test_coverage_subs_all_path_only_and_frames(
                 ],
             )
 
-        async def get_translations_for_episodes(self, ep_ids: list[int]) -> list[Any]:
+        async def get_translations_for_episodes(self, ep_ids: list[int], **_: Any) -> list[Any]:
             trs: list[Any] = []
             for eid in ep_ids:
                 ep_num = eid - 100

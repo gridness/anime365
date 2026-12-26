@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urljoin
 
@@ -17,6 +19,7 @@ from anime365 import AsyncAnime365
 from anime365._core import absolutize, parse_payload
 from anime365.errors import Anime365Error, Anime365NetworkError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from rapidfuzz import fuzz
 
 from anime365_cli.config import Settings
 
@@ -40,6 +43,77 @@ TRANSLATION_COMPACT_FIELDS = (
     "authorsSummary,authorsList,isActive,priority,addedDateTime,updatedDateTime,"
     "url,embedUrl,duration"
 )
+_API_MAX_PAGE_LIMIT = 1000
+
+
+def _coerce_php_list(value: Any) -> Any:
+    """Convert PHP sparse-array JSON objects ({'0': a, '2': b}) into ordered lists."""
+    if isinstance(value, dict):
+        items = sorted(
+            value.items(),
+            key=lambda kv: (0, int(kv[0])) if str(kv[0]).isdigit() else (1, str(kv[0])),
+        )
+        return [v for _, v in items]
+    return value
+
+
+def _coerce_php_str_list(value: Any, *, allow_none: bool) -> Any:
+    if value is None:
+        return None if allow_none else []
+    coerced = _coerce_php_list(value)
+    if isinstance(coerced, list):
+        return [str(x) for x in coerced if x is not None]
+    return coerced
+
+
+def _empty_list_to_none(value: Any) -> Any:
+    """PHP encodes empty associative arrays as [] instead of {} / null."""
+    return None if value == [] else value
+
+
+def author_exact_match(
+    authors_summary: str | None,
+    authors_list: Sequence[str] | None,
+    pattern: str | None,
+) -> bool:
+    """Return True if pattern is a case-insensitive substring of author metadata."""
+    if not pattern:
+        return True
+    pat = pattern.strip().lower()
+    if not pat:
+        return True
+    hay_parts = [authors_summary or "", *(authors_list or ())]
+    return pat in " ".join(hay_parts).lower()
+
+
+def author_matches_text(
+    authors_summary: str | None,
+    authors_list: Sequence[str] | None,
+    pattern: str | None,
+) -> bool:
+    """Match studio pattern via case-insensitive substring or length-guarded fuzzy match."""
+    if not pattern:
+        return True
+    pat = pattern.strip().lower()
+    if not pat:
+        return True
+    hay_parts = [authors_summary or "", *(authors_list or ())]
+    hay = " ".join(hay_parts).lower()
+    if pat in hay:
+        return True
+    # Guard fuzzy matching against reverse-substring false positives (e.g. shorter
+    # 'SovetRomantica' matching pattern 'SovetRomantica & YakuSub Studio').
+    if len(pat) < 4:
+        return False
+    min_part_len = math.ceil(len(pat) * 0.8)
+    for part in hay_parts:
+        p_low = part.strip().lower()
+        if len(p_low) < min_part_len:
+            continue
+        score = fuzz.partial_ratio(pat, p_low) if len(p_low) >= len(pat) else fuzz.ratio(pat, p_low)
+        if score >= 88:
+            return True
+    return False
 
 
 class _ApiModel(BaseModel):
@@ -91,6 +165,16 @@ class Series(_ApiModel):
     url: str | None = None
     episodes: list[Episode] | None = None
 
+    @field_validator("titles", mode="before")
+    @classmethod
+    def _empty_titles_to_none(cls, v: Any) -> Any:
+        return _empty_list_to_none(v)
+
+    @field_validator("episodes", mode="before")
+    @classmethod
+    def _php_episodes_to_list(cls, v: Any) -> Any:
+        return None if v is None else _coerce_php_list(v)
+
 
 class Translation(_ApiModel):
     id: int
@@ -116,6 +200,16 @@ class Translation(_ApiModel):
     episode: Episode | None = None
     series: Series | None = None
 
+    @field_validator("authors_list", mode="before")
+    @classmethod
+    def _php_authors_to_list(cls, v: Any) -> Any:
+        return _coerce_php_str_list(v, allow_none=True)
+
+    @field_validator("episode", "series", mode="before")
+    @classmethod
+    def _empty_nested_to_none(cls, v: Any) -> Any:
+        return _empty_list_to_none(v)
+
 
 class StreamOption(_ApiModel):
     height: int | None = None
@@ -124,7 +218,7 @@ class StreamOption(_ApiModel):
     @field_validator("urls", mode="before")
     @classmethod
     def _none_urls_to_list(cls, v: Any) -> Any:
-        return [] if v is None else v
+        return _coerce_php_str_list(v, allow_none=False)
 
 
 class DownloadOption(_ApiModel):
@@ -147,7 +241,7 @@ class EmbedTranslation(_ApiModel):
     @field_validator("stream", "download", mode="before")
     @classmethod
     def _none_media_to_list(cls, v: Any) -> Any:
-        return [] if v is None else v
+        return [] if v is None else _coerce_php_list(v)
 
 
 class User(_ApiModel):
@@ -396,7 +490,7 @@ class Anime365Client:
             params["season"] = norm_season
         if fields:
             params["fields"] = ",".join(fields)
-        data = await self._sdk.request("/series", params)
+        data = _coerce_php_list(await self._sdk.request("/series", params))
         if not isinstance(data, list):
             return []
         return [Series.model_validate(item) for item in data]
@@ -452,7 +546,7 @@ class Anime365Client:
             params["qualityType"] = quality_type
         if is_active is not None:
             params["isActive"] = is_active
-        data = await self._sdk.request("/translations", params)
+        data = _coerce_php_list(await self._sdk.request("/translations", params))
         if not isinstance(data, list):
             return []
         return [Translation.model_validate(item) for item in data]
@@ -502,18 +596,31 @@ class Anime365Client:
         raise Anime365NetworkError(f"All Anime365 mirrors failed for {path}: {last_err}")
 
     async def get_series_by_mal_ids(self, mal_ids: list[int]) -> list[Series]:
-        """Bulk-fetch series via PHP `myAnimeListId[]` (chunks of 50, limit=100)."""
+        """Bulk-fetch series via PHP `myAnimeListId[]` (chunks of 50, paginated)."""
         if not mal_ids:
             return []
         unique = sorted(set(mal_ids))
         results: list[Series] = []
+        seen_ids: set[int] = set()
         for i in range(0, len(unique), 50):
             chunk = unique[i : i + 50]
-            params = [("myAnimeListId[]", str(mid)) for mid in chunk]
-            params.append(("limit", "100"))
-            data = await self._request_array_params("/series", params)
-            if isinstance(data, list):
-                results.extend(Series.model_validate(item) for item in data)
+            offset = 0
+            while True:
+                params = [("myAnimeListId[]", str(mid)) for mid in chunk]
+                params.append(("limit", str(_API_MAX_PAGE_LIMIT)))
+                if offset > 0:
+                    params.append(("offset", str(offset)))
+                data = _coerce_php_list(await self._request_array_params("/series", params))
+                if not isinstance(data, list) or not data:
+                    break
+                for item in data:
+                    series = Series.model_validate(item)
+                    if int(series.id) not in seen_ids:
+                        seen_ids.add(int(series.id))
+                        results.append(series)
+                if len(data) < _API_MAX_PAGE_LIMIT:
+                    break
+                offset += len(data)
         return results
 
     async def get_translations_for_episodes(
@@ -521,24 +628,43 @@ class Anime365Client:
         episode_ids: list[int],
         *,
         is_active: int = 1,
+        translation_type: str | None = None,
+        quality_type: str | None = None,
         chunk_size: int = 30,
         fields: str | None = TRANSLATION_COMPACT_FIELDS,
     ) -> list[Translation]:
-        """Bulk-fetch compact translations via `episodeId[]` in chunks of 30."""
+        """Bulk-fetch compact translations via `episodeId[]` with 1000-row pagination."""
         if not episode_ids:
             return []
         unique = sorted(set(episode_ids))
         results: list[Translation] = []
+        seen_ids: set[int] = set()
         for i in range(0, len(unique), chunk_size):
             chunk = unique[i : i + chunk_size]
-            params = [("episodeId[]", str(eid)) for eid in chunk]
-            params.append(("isActive", str(is_active)))
-            params.append(("limit", "5000"))
-            if fields:
-                params.append(("fields", fields))
-            data = await self._request_array_params("/translations", params)
-            if isinstance(data, list):
-                results.extend(Translation.model_validate(item) for item in data)
+            offset = 0
+            while True:
+                params = [("episodeId[]", str(eid)) for eid in chunk]
+                params.append(("isActive", str(is_active)))
+                if translation_type:
+                    params.append(("type", translation_type))
+                if quality_type:
+                    params.append(("qualityType", quality_type))
+                params.append(("limit", str(_API_MAX_PAGE_LIMIT)))
+                if offset > 0:
+                    params.append(("offset", str(offset)))
+                if fields:
+                    params.append(("fields", fields))
+                data = _coerce_php_list(await self._request_array_params("/translations", params))
+                if not isinstance(data, list) or not data:
+                    break
+                for item in data:
+                    tr = Translation.model_validate(item)
+                    if int(tr.id) not in seen_ids:
+                        seen_ids.add(int(tr.id))
+                        results.append(tr)
+                if len(data) < _API_MAX_PAGE_LIMIT:
+                    break
+                offset += len(data)
         return results
 
     async def fetch_catalog_page(
@@ -550,14 +676,16 @@ class Anime365Client:
             "id,anilistId,myAnimeListId,aniDbId,titles,type,"
             "numberOfEpisodes,isAiring,isActive,year,season,url"
         )
-        data = await self._sdk.request(
-            "/series",
-            {
-                "order": "id",
-                "afterId": after_id,
-                "limit": limit,
-                "fields": fields,
-            },
+        data = _coerce_php_list(
+            await self._sdk.request(
+                "/series",
+                {
+                    "order": "id",
+                    "afterId": after_id,
+                    "limit": limit,
+                    "fields": fields,
+                },
+            )
         )
         if not isinstance(data, list):
             return []
@@ -565,7 +693,8 @@ class Anime365Client:
         for item in data:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
-            titles = item.get("titles") or {}
+            raw_titles = item.get("titles")
+            titles = raw_titles if isinstance(raw_titles, dict) else {}
             rows.append(
                 {
                     "series_id": int(item["id"]),
@@ -657,7 +786,7 @@ class Anime365Client:
             params["status"] = status
         if series_id is not None:
             params["seriesId"] = series_id
-        data = await self._sdk.request("/me/anime-list", params)
+        data = _coerce_php_list(await self._sdk.request("/me/anime-list", params))
         if not isinstance(data, list):
             return []
         return [AnimeListEntry.model_validate(item) for item in data]
@@ -768,9 +897,11 @@ class Anime365Client:
 
     async def get_watch_next(self, *, limit: int = 30, offset: int = 0) -> list[WatchNextItem]:
         self._require_token()
-        data = await self._sdk.request(
-            "/me/watch-next",
-            {"limit": min(max(limit, 1), 100), "offset": max(offset, 0)},
+        data = _coerce_php_list(
+            await self._sdk.request(
+                "/me/watch-next",
+                {"limit": min(max(limit, 1), 100), "offset": max(offset, 0)},
+            )
         )
         if not isinstance(data, list):
             return []

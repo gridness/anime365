@@ -14,13 +14,14 @@ from collections import Counter
 from typing import Any, Literal
 
 from anime365.errors import Anime365Error, Anime365NetworkError
+from pydantic import ValidationError as PydanticValidationError
 
 from anime365_cli import __version__
 from anime365_cli.anilist_client import AniListError
 from anime365_cli.anime365_client import parse_main_episode_int
 from anime365_cli.cli_output import format_quotes_compact
 from anime365_cli.config import inspect_jwt_expiry
-from anime365_cli.db import normalize_studio_scope, parse_studio_scope
+from anime365_cli.db import SchemaVersionError, normalize_studio_scope, parse_studio_scope
 from anime365_cli.runtime import AppContext
 from anime365_cli.subtitles import format_ms
 from anime365_cli.sync_engine import (
@@ -112,6 +113,20 @@ def classify_error(exc: Exception) -> ServiceError:
         if status == 404:
             return NotFoundError(msg)
         return ServiceError(msg, code="anime365_error")
+    if isinstance(exc, PydanticValidationError):
+        return ServiceError(
+            str(exc),
+            code="api_parse_error",
+            exit_code=EXIT_ERROR,
+            hint="Unexpected upstream API payload shape.",
+        )
+    if isinstance(exc, SchemaVersionError):
+        return ServiceError(
+            str(exc),
+            code="schema_version_error",
+            exit_code=EXIT_ERROR,
+            hint="Upgrade anime365-cli to a version supporting this database schema.",
+        )
     if isinstance(exc, ValueError):
         msg = str(exc)
         low = msg.lower()
@@ -1448,7 +1463,7 @@ class Anime365Service:
     async def resolve_stream_or_play(
         self,
         *,
-        episode_number: int,
+        episode_number: int | None = 1,
         anilist_id: int | None = None,
         series_id: int | None = None,
         mal_id: int | None = None,
@@ -1463,16 +1478,34 @@ class Anime365Service:
         include_streams: Literal["none", "best", "all"] = "none",
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
+        if translation_id is not None and not any(
+            v is not None for v in (anilist_id, series_id, mal_id, query)
+        ):
+            return await self.app.watchability.resolve_stream_or_play(
+                series_id=None,
+                mal_id=None,
+                anilist_id=None,
+                episode_number=episode_number,
+                translation_id=translation_id,
+                translation_type=translation_type,
+                author_pattern=author_pattern,
+                quality_type=quality_type,
+                min_height=min_height,
+                secondary_sub_lang=secondary_sub_lang,
+                launch_player=launch_player,
+                include_streams=include_streams,
+            )
         resolved = await self.app.resolver.resolve(
             anilist_id=anilist_id, series_id=series_id, mal_id=mal_id, query=query
         )
         if not resolved.series_id:
             raise NotFoundError("Could not map anime to an Anime365 series_id.")
+        ep_num = (episode_number if episode_number is not None else 1) + resolved.episode_offset
         return await self.app.watchability.resolve_stream_or_play(
             series_id=resolved.series_id,
             mal_id=resolved.mal_id,
             anilist_id=resolved.anilist_id,
-            episode_number=episode_number + resolved.episode_offset,
+            episode_number=ep_num,
             translation_id=translation_id,
             translation_type=translation_type,
             author_pattern=author_pattern,
@@ -1486,7 +1519,7 @@ class Anime365Service:
     async def get_stream_url(
         self,
         *,
-        episode_number: int,
+        episode_number: int | None = 1,
         anilist_id: int | None = None,
         series_id: int | None = None,
         mal_id: int | None = None,
@@ -1499,14 +1532,29 @@ class Anime365Service:
         allow_multipart: bool = False,
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
+        if translation_id is not None and not any(
+            v is not None for v in (anilist_id, series_id, mal_id, query)
+        ):
+            return await self.app.watchability.get_stream_url(
+                series_id=None,
+                episode_number=episode_number,
+                anilist_id=None,
+                translation_id=translation_id,
+                translation_type=translation_type,
+                author_pattern=author_pattern,
+                quality_type=quality_type,
+                lowest=lowest,
+                allow_multipart=allow_multipart,
+            )
         resolved = await self.app.resolver.resolve(
             anilist_id=anilist_id, series_id=series_id, mal_id=mal_id, query=query
         )
         if not resolved.series_id:
             raise NotFoundError("Could not map anime to an Anime365 series_id.")
+        ep_num = (episode_number if episode_number is not None else 1) + resolved.episode_offset
         return await self.app.watchability.get_stream_url(
             series_id=resolved.series_id,
-            episode_number=episode_number + resolved.episode_offset,
+            episode_number=ep_num,
             anilist_id=resolved.anilist_id,
             translation_id=translation_id,
             translation_type=translation_type,
@@ -1519,7 +1567,7 @@ class Anime365Service:
     async def extract_audio_clip(
         self,
         *,
-        episode_number: int,
+        episode_number: int | None = 1,
         start_time: str,
         duration_sec: float = 12.0,
         anilist_id: int | None = None,
@@ -1533,14 +1581,30 @@ class Anime365Service:
         output_path: str | None = None,
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
+        if translation_id is not None and not any(
+            v is not None for v in (anilist_id, series_id, mal_id, query)
+        ):
+            return await self.app.watchability.extract_audio_clip(
+                series_id=None,
+                episode_number=episode_number,
+                start_time=start_time,
+                duration_sec=duration_sec,
+                anilist_id=None,
+                translation_id=translation_id,
+                translation_type=translation_type,
+                author_pattern=author_pattern,
+                quality_type=quality_type,
+                output_path=output_path,
+            )
         resolved = await self.app.resolver.resolve(
             anilist_id=anilist_id, series_id=series_id, mal_id=mal_id, query=query
         )
         if not resolved.series_id:
             raise NotFoundError("Could not map anime to an Anime365 series_id.")
+        ep_num = (episode_number if episode_number is not None else 1) + resolved.episode_offset
         return await self.app.watchability.extract_audio_clip(
             series_id=resolved.series_id,
-            episode_number=episode_number + resolved.episode_offset,
+            episode_number=ep_num,
             start_time=start_time,
             duration_sec=duration_sec,
             anilist_id=resolved.anilist_id,
@@ -1554,7 +1618,7 @@ class Anime365Service:
     async def extract_frames(
         self,
         *,
-        episode_number: int,
+        episode_number: int | None = 1,
         start_time: str = "00:00",
         duration_sec: float = 30.0,
         fps: float = 1.0,
@@ -1573,14 +1637,35 @@ class Anime365Service:
         output_path: str | None = None,
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
+        if translation_id is not None and not any(
+            v is not None for v in (anilist_id, series_id, mal_id, query)
+        ):
+            return await self.app.watchability.extract_frames(
+                series_id=None,
+                episode_number=episode_number,
+                start_time=start_time,
+                duration_sec=duration_sec,
+                fps=fps,
+                single=single,
+                tile_width=tile_width,
+                max_frames=max_frames,
+                lowest=lowest,
+                anilist_id=None,
+                translation_id=translation_id,
+                translation_type=translation_type,
+                author_pattern=author_pattern,
+                quality_type=quality_type,
+                output_path=output_path,
+            )
         resolved = await self.app.resolver.resolve(
             anilist_id=anilist_id, series_id=series_id, mal_id=mal_id, query=query
         )
         if not resolved.series_id:
             raise NotFoundError("Could not map anime to an Anime365 series_id.")
+        ep_num = (episode_number if episode_number is not None else 1) + resolved.episode_offset
         return await self.app.watchability.extract_frames(
             series_id=resolved.series_id,
-            episode_number=episode_number + resolved.episode_offset,
+            episode_number=ep_num,
             start_time=start_time,
             duration_sec=duration_sec,
             fps=fps,

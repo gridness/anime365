@@ -22,10 +22,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from rapidfuzz import fuzz
-
 from anime365_cli.anilist_client import AniListClient
-from anime365_cli.anime365_client import Anime365Client, Series, Translation, parse_main_episode_int
+from anime365_cli.anime365_client import (
+    Anime365Client,
+    Series,
+    Translation,
+    author_exact_match,
+    author_matches_text,
+    parse_main_episode_int,
+)
 from anime365_cli.config import Settings
 from anime365_cli.db import Store, select_studio_pref
 from anime365_cli.resolver import IdResolver
@@ -35,6 +40,7 @@ CACHE_TTL_AIRING = 15 * 60
 CACHE_TTL_FINISHED_BD = 7 * 86400
 CACHE_TTL_FINISHED_TV = 24 * 3600
 MAX_FULL_MATRIX_EPISODES = 120
+MATRIX_CACHE_VERSION = 2
 
 
 def _format_episode_ranges(ep_nums: list[int]) -> str:
@@ -77,16 +83,7 @@ def _merge_studio_pref(
 
 
 def _author_matches(tr: Translation, pattern: str | None) -> bool:
-    if not pattern:
-        return True
-    pat = pattern.strip().lower()
-    if not pat:
-        return True
-    hay_parts = [tr.authors_summary or "", *(tr.authors_list or [])]
-    hay = " ".join(hay_parts).lower()
-    if pat in hay:
-        return True
-    return any(fuzz.partial_ratio(pat, p.lower()) >= 82 for p in hay_parts if p)
+    return author_matches_text(tr.authors_summary, tr.authors_list, pattern)
 
 
 def _select_ranked_translations(
@@ -153,6 +150,9 @@ def _select_ranked_translations(
 
     filtered.sort(
         key=lambda t: (
+            1
+            if (use_author and author_exact_match(t.authors_summary, t.authors_list, use_author))
+            else 0,
             1 if (use_qual and t.quality_type == use_qual) else 0,
             1 if t.quality_type == "bd" else 0,
             1 if (use_height and int(t.height or 0) >= use_height) else 0,
@@ -252,7 +252,7 @@ class WatchabilityEngine:
             cached = await self.store.get_translation_cache(
                 series_id, max_age_seconds=CACHE_TTL_FINISHED_BD
             )
-            if cached:
+            if cached and cached.get("matrix_version") == MATRIX_CACHE_VERSION:
                 ttl = (
                     CACHE_TTL_AIRING
                     if cached.get("is_airing")
@@ -335,6 +335,7 @@ class WatchabilityEngine:
         )[:20]
 
         payload = {
+            "matrix_version": MATRIX_CACHE_VERSION,
             "series_id": series_id,
             "is_airing": bool(series.is_airing),
             "total_main_episodes": len(main_eps),
@@ -520,8 +521,14 @@ class WatchabilityEngine:
                 key=lambda item: item[0],
             )
             ep_id_to_num = {eid: num for num, eid in main_eps}
+            tr_kwargs: dict[str, Any] = {}
+            if translation_type:
+                tr_kwargs["translation_type"] = translation_type
+            if quality_type:
+                tr_kwargs["quality_type"] = quality_type
             translations = await self.a365.get_translations_for_episodes(
-                [eid for _, eid in main_eps]
+                [eid for _, eid in main_eps],
+                **tr_kwargs,
             )
             per_ep: dict[str, list[dict[str, Any]]] = {str(num): [] for num, _ in main_eps}
             for tr in translations:
@@ -550,7 +557,6 @@ class WatchabilityEngine:
             sampled = bool(matrix.get("sampled"))
             sampled_count = int(matrix.get("sampled_episodes_count") or len(per_ep))
 
-        pat = author_pattern.strip().lower() if author_pattern else None
         # Aggregate by (type, authors) -> episode -> best (rank, tid, quality, height)
         by_group: dict[tuple[str, str], dict[int, tuple[tuple[int, int], int, str, int]]] = {}
         for ep_str, trs in per_ep.items():
@@ -563,10 +569,10 @@ class WatchabilityEngine:
                 if quality_type and q_type != quality_type:
                     continue
                 authors = str(tr.get("authors") or "(unknown)")
-                if pat:
-                    hay = f"{authors} {' '.join(tr.get('authors_list') or [])}".lower()
-                    if pat not in hay and fuzz.partial_ratio(pat, hay) < 82:
-                        continue
+                if author_pattern and not author_matches_text(
+                    tr.get("authors"), tr.get("authors_list"), author_pattern
+                ):
+                    continue
                 h = int(tr.get("height") or 0)
                 rank = (1 if q_type == "bd" else 0, h)
                 ep_map = by_group.setdefault((t_type, authors), {})
@@ -761,13 +767,10 @@ class WatchabilityEngine:
                         continue
                     if ep_height and int(tr["height"] or 0) < ep_height:
                         continue
-                    if ep_author:
-                        hay = f"{tr['authors']} {' '.join(tr.get('authors_list') or [])}".lower()
-                        if (
-                            ep_author.lower() not in hay
-                            and fuzz.partial_ratio(ep_author.lower(), hay) < 82
-                        ):
-                            continue
+                    if ep_author and not author_matches_text(
+                        tr.get("authors"), tr.get("authors_list"), ep_author
+                    ):
+                        continue
                     ep_hit = True
                     if tr["authors"]:
                         matched_studios.add(tr["authors"])
@@ -945,12 +948,14 @@ class WatchabilityEngine:
                                 and t["quality_type"] != ep_pref["quality_type"]
                             ):
                                 matches_pref = False
-                            if ep_pref.get("author_pattern"):
-                                pat = ep_pref["author_pattern"].lower()
-                                authors_str = " ".join(t.get("authors_list") or [])
-                                hay = f"{t['authors']} {authors_str}".lower()
-                                if pat not in hay and fuzz.partial_ratio(pat, hay) < 82:
-                                    matches_pref = False
+                            if ep_pref.get("min_height") and int(t.get("height") or 0) < int(
+                                ep_pref["min_height"]
+                            ):
+                                matches_pref = False
+                            if ep_pref.get("author_pattern") and not author_matches_text(
+                                t.get("authors"), t.get("authors_list"), ep_pref["author_pattern"]
+                            ):
+                                matches_pref = False
                         else:
                             # Default preferred signal: any ru sub/dub or subEn.
                             matches_pref = t["type"] in {"subRu", "voiceRu", "subEn"}
@@ -1175,8 +1180,8 @@ class WatchabilityEngine:
     async def _rank_episode_translations(
         self,
         *,
-        series_id: int,
-        episode_number: int,
+        series_id: int | None = None,
+        episode_number: int | None = None,
         anilist_id: int | None = None,
         translation_id: int | None = None,
         translation_type: str | None = None,
@@ -1186,6 +1191,29 @@ class WatchabilityEngine:
         use_studio_pref: bool = True,
     ) -> tuple[Any, list[Translation], list[Translation], dict[str, Any]]:
         """Resolve episode and return ranked matching translations (best first) + selection meta."""
+        if translation_id is not None and series_id is None:
+            chosen = await self.a365.get_translation_by_id(translation_id)
+            ep_obj = chosen.episode
+            ep_id = int(chosen.episode_id or (ep_obj.id if ep_obj is not None else 0))
+            return (
+                ep_obj,
+                [],
+                [chosen],
+                {
+                    "min_height": min_height,
+                    "series_id": int(chosen.series_id or 0),
+                    "episode_id": ep_id,
+                    "episode_number": (
+                        episode_number
+                        if episode_number is not None
+                        else (parse_main_episode_int(ep_obj) if ep_obj is not None else None)
+                    ),
+                },
+            )
+
+        if series_id is None or episode_number is None:
+            raise ValueError("Provide series_id + episode_number or explicit translation_id.")
+
         series = await self.a365.get_series_by_id(series_id)
         ep = next(
             (e for e in (series.episodes or []) if parse_main_episode_int(e) == episode_number),
@@ -1278,9 +1306,9 @@ class WatchabilityEngine:
     async def resolve_stream_or_play(
         self,
         *,
-        series_id: int,
-        mal_id: int | None,
-        episode_number: int,
+        series_id: int | None = None,
+        mal_id: int | None = None,
+        episode_number: int | None = None,
         anilist_id: int | None = None,
         translation_id: int | None = None,
         translation_type: str | None = None,
@@ -1305,6 +1333,23 @@ class WatchabilityEngine:
         )
         chosen = candidates[0]
         tid = int(chosen.id)
+        eff_series_id = (
+            series_id
+            if series_id is not None
+            else int(sel_meta.get("series_id") or chosen.series_id or 0)
+        )
+        eff_ep_id = (
+            int(ep.id)
+            if ep is not None
+            else int(sel_meta.get("episode_id") or chosen.episode_id or 0)
+        )
+        eff_ep_num = (
+            episode_number if episode_number is not None else sel_meta.get("episode_number")
+        )
+        eff_mal_id = mal_id or (chosen.series.my_anime_list_id if chosen.series else None)
+        eff_al_id = anilist_id or (chosen.series.anilist_id if chosen.series else None)
+        if secondary_sub_lang and not translations and eff_ep_id:
+            translations = await self.a365.get_translations_for_episodes([eff_ep_id])
 
         stream_info: dict[str, Any] | None = None
         stream_error: str | None = None
@@ -1368,8 +1413,8 @@ class WatchabilityEngine:
             try:
                 doc, _ = await self.subtitles.ensure_indexed(
                     chosen,
-                    anilist_id=anilist_id,
-                    episode_int=episode_number,
+                    anilist_id=eff_al_id,
+                    episode_int=eff_ep_num,
                     require_raw_file=True,
                 )
                 raw_path = doc.get("raw_path")
@@ -1387,8 +1432,8 @@ class WatchabilityEngine:
             )
             sec_hit = await self.subtitles.ensure_first_available(
                 sec_candidates,
-                anilist_id=anilist_id,
-                episode_int=episode_number,
+                anilist_id=eff_al_id,
+                episode_int=eff_ep_num,
                 require_raw_file=launch_player in {"iina", "mpv"},
             )
             if sec_hit is not None:
@@ -1397,7 +1442,11 @@ class WatchabilityEngine:
                 if sec_raw and str(sec_raw) != primary_sub_path and Path(str(sec_raw)).is_file():
                     secondary_sub_path = str(sec_raw)
 
-        aniskip = await self.subtitles.get_aniskip_times(mal_id, episode_number) if mal_id else []
+        aniskip = (
+            await self.subtitles.get_aniskip_times(eff_mal_id, eff_ep_num)
+            if (eff_mal_id and eff_ep_num is not None)
+            else []
+        )
 
         launched: dict[str, Any] = {"player": launch_player, "launched": False}
         if launch_player == "browser" and chosen.url:
@@ -1499,9 +1548,9 @@ class WatchabilityEngine:
             launched["pref_fallback"] = sel_meta["pref_fallback"]
 
         return {
-            "series_id": series_id,
-            "episode_id": int(ep.id),
-            "episode_number": episode_number,
+            "series_id": eff_series_id,
+            "episode_id": eff_ep_id,
+            "episode_number": eff_ep_num,
             "translation": {
                 "translation_id": tid,
                 "type": chosen.type,
@@ -1521,8 +1570,8 @@ class WatchabilityEngine:
     async def get_stream_url(
         self,
         *,
-        series_id: int,
-        episode_number: int,
+        series_id: int | None = None,
+        episode_number: int | None = None,
         anilist_id: int | None = None,
         translation_id: int | None = None,
         translation_type: str | None = "raw",
@@ -1535,7 +1584,7 @@ class WatchabilityEngine:
         if not self.a365.has_token:
             raise RuntimeError("Anime365 premium access_token is required for direct stream URLs.")
 
-        _, _, candidates, _ = await self._rank_episode_translations(
+        _, _, candidates, sel_meta = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
             anilist_id=anilist_id,
@@ -1547,6 +1596,14 @@ class WatchabilityEngine:
         )
         chosen = candidates[0]
         tid = int(chosen.id)
+        eff_series_id = (
+            series_id
+            if series_id is not None
+            else int(sel_meta.get("series_id") or chosen.series_id or 0)
+        )
+        eff_ep_num = (
+            episode_number if episode_number is not None else sel_meta.get("episode_number")
+        )
         embed = await self.a365.get_translation_embed(tid)
         all_streams = [s for s in (embed.stream or []) if s.urls]
         if not all_streams:
@@ -1570,8 +1627,8 @@ class WatchabilityEngine:
             "height": picked.height,
             "multipart": len(picked.urls) > 1,
             "segment_count": len(picked.urls),
-            "series_id": series_id,
-            "episode_number": episode_number,
+            "series_id": eff_series_id,
+            "episode_number": eff_ep_num,
             "translation_id": tid,
             "type": chosen.type,
             "quality_type": chosen.quality_type,
@@ -1581,8 +1638,8 @@ class WatchabilityEngine:
     async def extract_audio_clip(
         self,
         *,
-        series_id: int,
-        episode_number: int,
+        series_id: int | None = None,
+        episode_number: int | None = None,
         start_time: str,
         duration_sec: float = 12.0,
         anilist_id: int | None = None,
@@ -1602,7 +1659,7 @@ class WatchabilityEngine:
         start_s = max(0.0, start_ms / 1000.0)
         dur = max(1.0, min(60.0, float(duration_sec)))
 
-        _, _, candidates, _ = await self._rank_episode_translations(
+        _, _, candidates, sel_meta = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
             anilist_id=anilist_id,
@@ -1613,6 +1670,14 @@ class WatchabilityEngine:
             use_studio_pref=False,
         )
         chosen = candidates[0]
+        eff_series_id = (
+            series_id
+            if series_id is not None
+            else int(sel_meta.get("series_id") or chosen.series_id or 0)
+        )
+        eff_ep_num = (
+            episode_number if episode_number is not None else sel_meta.get("episode_number")
+        )
 
         tid = int(chosen.id)
         embed = await self.a365.get_translation_embed(tid)
@@ -1632,7 +1697,8 @@ class WatchabilityEngine:
         else:
             clips_dir = self.settings.clips_dir
             clips_dir.mkdir(parents=True, exist_ok=True)
-            out_file = clips_dir / f"s{series_id}_e{episode_number}_t{tid}_{start_ms}ms.mp3"
+            ep_tag = eff_ep_num if eff_ep_num is not None else 0
+            out_file = clips_dir / f"s{eff_series_id}_e{ep_tag}_t{tid}_{start_ms}ms.mp3"
 
         cmd = [
             "ffmpeg",
@@ -1666,8 +1732,8 @@ class WatchabilityEngine:
         return {
             "path": str(out_file),
             "bytes": out_file.stat().st_size,
-            "series_id": series_id,
-            "episode_number": episode_number,
+            "series_id": eff_series_id,
+            "episode_number": eff_ep_num,
             "translation_id": tid,
             "type": chosen.type,
             "quality_type": chosen.quality_type,
@@ -1679,8 +1745,8 @@ class WatchabilityEngine:
     async def extract_frames(
         self,
         *,
-        series_id: int,
-        episode_number: int,
+        series_id: int | None = None,
+        episode_number: int | None = None,
         start_time: str = "00:00",
         duration_sec: float = 30.0,
         fps: float = 1.0,
@@ -1706,7 +1772,7 @@ class WatchabilityEngine:
         is_single = single or duration_sec <= 0
         use_lowest = (not is_single) if lowest is None else lowest
 
-        _, _, candidates, _ = await self._rank_episode_translations(
+        _, _, candidates, sel_meta = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
             anilist_id=anilist_id,
@@ -1717,6 +1783,15 @@ class WatchabilityEngine:
             use_studio_pref=False,
         )
         chosen = candidates[0]
+        eff_series_id = (
+            series_id
+            if series_id is not None
+            else int(sel_meta.get("series_id") or chosen.series_id or 0)
+        )
+        eff_ep_num = (
+            episode_number if episode_number is not None else sel_meta.get("episode_number")
+        )
+        ep_tag = eff_ep_num if eff_ep_num is not None else 0
         tid = int(chosen.id)
         embed = await self.a365.get_translation_embed(tid)
         single_streams = [s for s in (embed.stream or []) if len(s.urls) == 1]
@@ -1739,7 +1814,7 @@ class WatchabilityEngine:
             else:
                 frames_dir = self.settings.frames_dir
                 frames_dir.mkdir(parents=True, exist_ok=True)
-                out_file = frames_dir / f"s{series_id}_e{episode_number}_t{tid}_{start_ms}ms.png"
+                out_file = frames_dir / f"s{eff_series_id}_e{ep_tag}_t{tid}_{start_ms}ms.png"
 
             cmd = [
                 "ffmpeg",
@@ -1765,8 +1840,8 @@ class WatchabilityEngine:
                 "mode": "single",
                 "path": str(out_file),
                 "bytes": out_file.stat().st_size,
-                "series_id": series_id,
-                "episode_number": episode_number,
+                "series_id": eff_series_id,
+                "episode_number": eff_ep_num,
                 "translation_id": tid,
                 "height": picked.height,
                 "type": chosen.type,
@@ -1793,7 +1868,7 @@ class WatchabilityEngine:
         else:
             frames_dir = self.settings.frames_dir
             frames_dir.mkdir(parents=True, exist_ok=True)
-            out_file = frames_dir / f"s{series_id}_e{episode_number}_t{tid}_{start_ms}ms_grid.jpg"
+            out_file = frames_dir / f"s{eff_series_id}_e{ep_tag}_t{tid}_{start_ms}ms_grid.jpg"
 
         vf = f"fps={eff_fps:.6g},scale={width}:-2,tile={cols}x{rows}:padding=2:margin=2"
         cmd = [
@@ -1827,8 +1902,8 @@ class WatchabilityEngine:
             "mode": "grid",
             "path": str(out_file),
             "bytes": out_file.stat().st_size,
-            "series_id": series_id,
-            "episode_number": episode_number,
+            "series_id": eff_series_id,
+            "episode_number": eff_ep_num,
             "translation_id": tid,
             "height": picked.height,
             "type": chosen.type,

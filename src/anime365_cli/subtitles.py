@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
 import shutil
@@ -21,7 +22,13 @@ from typing import Any, Literal
 import httpx
 import pysubs2
 
-from anime365_cli.anime365_client import Anime365Client, Translation, parse_main_episode_int
+from anime365_cli.anime365_client import (
+    Anime365Client,
+    Translation,
+    author_exact_match,
+    author_matches_text,
+    parse_main_episode_int,
+)
 from anime365_cli.config import Settings
 from anime365_cli.db import Store
 
@@ -149,12 +156,18 @@ def parse_timestamp_to_ms(raw: str | int | float) -> int:
     """Parse '14:22', '01:14:22.5', seconds, or milliseconds into milliseconds."""
     if isinstance(raw, (int, float)):
         val = float(raw)
+        if val < 0:
+            raise ValueError(f"Timestamp must be non-negative: {raw!r}")
         return int(val if val > 10_000 else val * 1000)
     s = raw.strip()
     if ":" not in s:
         val = float(s)
+        if val < 0:
+            raise ValueError(f"Timestamp must be non-negative: {raw!r}")
         return int(val if val > 10_000 else val * 1000)
     parts = [float(p) for p in s.split(":")]
+    if any(p < 0 for p in parts):
+        raise ValueError(f"Timestamp must be non-negative: {raw!r}")
     if len(parts) == 2:
         return int((parts[0] * 60 + parts[1]) * 1000)
     if len(parts) == 3:
@@ -308,18 +321,28 @@ class SubtitleEngine:
         if not candidates:
             return []
 
-        pat = author_pattern.lower().strip() if author_pattern else None
-
-        def score(t: Translation) -> tuple[int, int, int, int, int]:
-            author_match = 0
-            if pat:
-                hay = f"{t.authors_summary or ''} {' '.join(t.authors_list or [])}".lower()
-                author_match = 1 if pat in hay else 0
+        def score(t: Translation) -> tuple[int, int, int, int, int, int]:
+            exact_author = (
+                1
+                if (
+                    author_pattern
+                    and author_exact_match(t.authors_summary, t.authors_list, author_pattern)
+                )
+                else 0
+            )
+            author_match = (
+                1
+                if (
+                    author_pattern
+                    and author_matches_text(t.authors_summary, t.authors_list, author_pattern)
+                )
+                else 0
+            )
             qual_match = 1 if (preferred_quality and t.quality_type == preferred_quality) else 0
             is_bd = 1 if t.quality_type == "bd" else 0
             height = int(t.height or 0)
             prio = int(t.priority or 0)
-            return (author_match, qual_match, is_bd, height, prio)
+            return (exact_author, author_match, qual_match, is_bd, height, prio)
 
         candidates.sort(key=score, reverse=True)
         return candidates
@@ -380,13 +403,14 @@ class SubtitleEngine:
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Download public .ass/.vtt if not cached, clean via pysubs2, and store in FTS5."""
         tid = int(translation.id)
+        need_raw = require_raw_file or include_signs
         if not force_refresh:
             existing = await self.store.get_subtitle_doc(tid)
             if existing:
                 raw_path_val = existing.get("raw_path")
                 raw_file = Path(str(raw_path_val)) if raw_path_val else None
                 raw_file_ok = bool(raw_file and raw_file.is_file())
-                if not require_raw_file or raw_file_ok:
+                if not need_raw or raw_file_ok:
                     if include_signs and raw_file_ok and raw_file is not None:
                         raw_cached = raw_file.read_text(encoding="utf-8")
                         signed_lines, _ = parse_and_clean_subtitles(
@@ -412,8 +436,10 @@ class SubtitleEngine:
         raw_path = self.settings.subs_dir / f"{tid}.{ext}"
         raw_path.write_text(raw_text, encoding="utf-8")
 
-        lines, duration_ms = parse_and_clean_subtitles(
-            raw_text, include_signs=include_signs, fmt=ext
+        # Always index clean dialogue (include_signs=False) into SQLite/FTS5 so a first
+        # fetch with --signs never pollutes quote search or later dialogue-only reads.
+        dialogue_lines, duration_ms = parse_and_clean_subtitles(
+            raw_text, include_signs=False, fmt=ext
         )
         doc = await self.store.upsert_subtitle_doc(
             translation_id=tid,
@@ -426,8 +452,13 @@ class SubtitleEngine:
             authors=translation.authors_summary,
             duration_ms=duration_ms,
             raw_path=str(raw_path),
-            lines=lines,
+            lines=dialogue_lines,
         )
+        if include_signs:
+            signed_lines, _ = parse_and_clean_subtitles(raw_text, include_signs=True, fmt=ext)
+            for idx, item in enumerate(signed_lines):
+                item["line_index"] = idx
+            return doc, signed_lines
         indexed_lines = await self.store.get_all_subtitle_lines(tid)
         return doc, indexed_lines
 
@@ -505,12 +536,10 @@ class SubtitleEngine:
                     author_pattern=author_pattern,
                 )
                 if author_pattern:
-                    pat = author_pattern.lower().strip()
                     matched = [
                         t
                         for t in candidates
-                        if pat
-                        in f"{t.authors_summary or ''} {' '.join(t.authors_list or [])}".lower()
+                        if author_matches_text(t.authors_summary, t.authors_list, author_pattern)
                     ]
                     if not matched:
                         avail_authors = sorted(
@@ -889,10 +918,11 @@ class SubtitleEngine:
             else:
                 try:
                     embed = await self.a365.get_translation_embed(translation_id)
-                    stream_urls = embed.stream[0].urls if embed.stream else []
-                    if len(stream_urls) == 1:
+                    single_streams = [s for s in (embed.stream or []) if len(s.urls) == 1]
+                    if single_streams:
+                        best_stream = max(single_streams, key=lambda s: int(s.height or 0))
                         audio_tag, image_tag = await self._extract_and_upload_media(
-                            stream_urls[0],
+                            best_stream.urls[0],
                             translation_id=translation_id,
                             start_ms=int(chosen["start_ms"]),
                             end_ms=int(chosen["end_ms"]),
@@ -969,7 +999,8 @@ class SubtitleEngine:
             audio_file = Path(tmp) / f"a365_{translation_id}_{start_ms}.mp3"
             img_file = Path(tmp) / f"a365_{translation_id}_{start_ms}.jpg"
 
-            subprocess.run(
+            await asyncio.to_thread(
+                subprocess.run,
                 [
                     "ffmpeg",
                     "-y",
@@ -991,7 +1022,8 @@ class SubtitleEngine:
                 check=True,
                 timeout=30,
             )
-            subprocess.run(
+            await asyncio.to_thread(
+                subprocess.run,
                 [
                     "ffmpeg",
                     "-y",
