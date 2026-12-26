@@ -33,5 +33,5 @@ Do not commit, push, or merge a release until every gate is satisfied:
 
 1. `just check` exits 0.
 2. `just smoke` exits 0 whenever changes touch API clients, SQLite, subtitles, or media/player integration.
-3. Spawn a fresh-context review subagent on `git diff` against [`CODING_STANDARDS.md`](CODING_STANDARDS.md) and resolve all reported defects.
+3. Spawn a fresh-context review subagent on `git diff` against [`CODING_STANDARDS.md`](CODING_STANDARDS.md), resolve all reported defects, and pick the Conventional Commit prefix using its §6 classification.
 4. After merging the `release-please` PR and verifying Release + PyPI succeeded, run `just sync-global` so local `anime365` and `SKILL.md` stay in sync.

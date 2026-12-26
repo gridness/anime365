@@ -32,4 +32,8 @@ Read during fresh-eyes diff review before committing or shipping. Every rule bel
 
 ## 6. Release Hygiene
 
+- Classify every commit prefix from `git diff` (the review must report whether the diff is breaking; per `release-please-config.json`, pre-1.0 breaking changes bump minor `0.X.0` instead of `1.0.0`, `feat:` bumps patch `0.x.Y`, and `1.0.0` requires an explicit `Release-As: 1.0.0` footer):
+  - `feat!:` / `fix!:` (scoped e.g. `feat(cli)!:`, or `BREAKING CHANGE:` footer; `!` on any type triggers a breaking bump) — breaking contract changes: removed/renamed commands, flags, or env vars, changed default output shapes, removed/renamed JSON keys or incompatible value-type changes, altered exit codes (`0..5`), or incompatible DB/config/Keychain formats.
+  - `feat:` / `fix:` / `perf:` — backwards-compatible additions, bug fixes, or performance wins (new commands, optional flags, additive JSON keys) → patch `0.x.Y`.
+  - `refactor:` / `docs:` — also cut a patch `0.x.Y` release (`hidden: false`); use `chore:` or `ci:` for internal/non-releasing maintenance and agent-doc updates (`hidden: true`).
 - Never merge a `release-please` PR (`gh pr merge`) before `main` CI is green and review findings are resolved (`ci.yml` skips duplicate `release-please--*` PR runs; `release.yml` re-verifies on the tag).
