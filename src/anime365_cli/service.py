@@ -18,7 +18,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from anime365_cli import __version__
 from anime365_cli.anilist_client import AniListError
-from anime365_cli.anime365_client import parse_main_episode_int
+from anime365_cli.anime365_client import PersonalListReadStatus, parse_main_episode_int
 from anime365_cli.cli_output import format_quotes_compact
 from anime365_cli.config import inspect_jwt_expiry
 from anime365_cli.db import SchemaVersionError, normalize_studio_scope, parse_studio_scope
@@ -471,7 +471,7 @@ class Anime365Service:
 
         if resolved.series_id:
             series = await self.app.a365.get_series_by_id(resolved.series_id)
-            main_eps = [
+            main_eps: list[dict[str, Any]] = [
                 {
                     "episode_id": int(e.id),
                     "episode_number": ep_num,
@@ -481,7 +481,7 @@ class Anime365Service:
                 for e in (series.episodes or [])
                 if (ep_num := parse_main_episode_int(e)) is not None
             ]
-            main_eps.sort(key=lambda x: x["episode_number"])
+            main_eps.sort(key=lambda x: int(x["episode_number"]))
             a365_block: dict[str, Any] = {
                 "series_id": int(series.id),
                 "titles": series.titles.model_dump() if series.titles else None,
@@ -649,7 +649,7 @@ class Anime365Service:
             ]
             return {"source": "watch_next", "count": len(out), "items": out}
 
-        a365_status_map = {
+        a365_status_map: dict[str, PersonalListReadStatus] = {
             "CURRENT": "watching",
             "PLANNING": "planned",
             "COMPLETED": "completed",
@@ -660,7 +660,7 @@ class Anime365Service:
 
         if source == "anime365":
             a365_entries = await self.app.a365.get_all_my_anime_list(
-                status=a365_status_map[status_filter] if status_filter else None  # type: ignore[arg-type]
+                status=a365_status_map[status_filter] if status_filter else None
             )
             rows = [
                 {
@@ -1141,6 +1141,58 @@ class Anime365Service:
             path_only=path_only,
             include_signs=include_signs,
             output_format=output_format,
+        )
+
+    async def audit_episode_subtitles(
+        self,
+        *,
+        episode_number: int | None = 1,
+        anilist_id: int | None = None,
+        series_id: int | None = None,
+        mal_id: int | None = None,
+        query: str | None = None,
+        lang: Literal["subRu", "subEn", "subJa", "subUk"] = "subRu",
+        ref_lang: Literal["subEn", "subJa", "subRu", "subUk"] | None = "subEn",
+        translation_ids: list[int] | None = None,
+        max_tracks: int = 12,
+        gap_sec: int = 45,
+        samples: int = 6,
+    ) -> dict[str, Any]:
+        await self.app.ensure_ready()
+        if translation_ids and not any(
+            v is not None for v in (anilist_id, series_id, mal_id, query)
+        ):
+            return await self.app.subtitles.audit_episode_subtitles(
+                series_id=None,
+                anilist_id=None,
+                episode_number=episode_number,
+                lang=lang,
+                ref_lang=ref_lang,
+                translation_ids=translation_ids,
+                max_tracks=max_tracks,
+                gap_sec=gap_sec,
+                samples=samples,
+            )
+        resolved = await self.app.resolver.resolve(
+            anilist_id=anilist_id, series_id=series_id, mal_id=mal_id, query=query
+        )
+        if not resolved.series_id:
+            raise NotFoundError("Could not map anime to an Anime365 series_id.")
+        ep_num = (
+            None
+            if (translation_ids and episode_number is None)
+            else (episode_number if episode_number is not None else 1) + resolved.episode_offset
+        )
+        return await self.app.subtitles.audit_episode_subtitles(
+            series_id=resolved.series_id,
+            anilist_id=resolved.anilist_id,
+            episode_number=ep_num,
+            lang=lang,
+            ref_lang=ref_lang,
+            translation_ids=translation_ids,
+            max_tracks=max_tracks,
+            gap_sec=gap_sec,
+            samples=samples,
         )
 
     async def index_subtitles(

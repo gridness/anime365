@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -94,7 +94,7 @@ async def test_play_auto_falls_back_past_fake_1080p_bd_embed(tmp_path: Path) -> 
 
     settings = Settings(data_dir=tmp_path, use_keyring=False, _anime365_token_override="tok")
     store = Store(settings.db_path)
-    ctx = AppContext(settings=settings, store=store, a365=FakeHeightFallbackA365())  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, store=store, a365=cast(Any, FakeHeightFallbackA365()))
     svc = Anime365Service(ctx)
     try:
         res = await svc.resolve_stream_or_play(
@@ -190,8 +190,8 @@ async def test_stream_url_multipart_guard_and_dry_run_mutations(tmp_path: Path) 
     ctx = AppContext(
         settings=settings,
         store=store,
-        a365=fake_a365,  # type: ignore[arg-type]
-        anilist=fake_al,  # type: ignore[arg-type]
+        a365=cast(Any, fake_a365),
+        anilist=cast(Any, fake_al),
     )
     svc = Anime365Service(ctx)
     try:

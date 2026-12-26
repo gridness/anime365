@@ -222,6 +222,45 @@ def render_subs_text(data: dict[str, Any]) -> str:
     return "\n".join([header, *rows])
 
 
+def render_subs_audit_text(data: dict[str, Any]) -> str:
+    lines = [
+        f"s:{data.get('series_id')} ep{data.get('episode_number')} ({data.get('lang')}) "
+        f"tracks={data.get('tracks_audited')}/{data.get('tracks_total')}"
+    ]
+    ref = data.get("reference")
+    if ref:
+        lines.append(
+            f"Ref: tr:{ref['translation_id']} {ref.get('lang')} {ref.get('quality_type')} "
+            f"({ref.get('authors')}, {ref.get('dialogue_lines')} lines)"
+        )
+    for tr in data.get("tracks") or []:
+        if tr.get("status") != "ok":
+            lines.append(
+                f"  tr:{tr['translation_id']} {tr.get('quality_type')}/{tr.get('height')}p "
+                f"{tr.get('authors')} [UNAVAILABLE: {tr.get('error')}]"
+            )
+            continue
+        dup = (
+            f" dup={tr['duplicate_of']}({tr['similarity_pct']}%)" if tr.get("duplicate_of") else ""
+        )
+        gaps = f" gaps={len(tr.get('large_gaps') or [])}(max {tr.get('max_gap_s')}s)"
+        ads = f" ads={tr.get('ad_hits')}" if tr.get("ad_hits") else ""
+        lines.append(
+            f"  tr:{tr['translation_id']} {tr.get('quality_type')}/{tr.get('height')}p "
+            f"{tr.get('authors')} | dlg={tr.get('dialogue_lines')} signs={tr.get('sign_lines')} "
+            f"styles={tr.get('styles_count')} end={tr.get('last_ts')}{gaps}{ads}{dup}"
+        )
+    samples = data.get("samples") or []
+    if samples:
+        lines.append("Samples:")
+        for s in samples:
+            ref_txt = f" [ref] {s['ref']}" if s.get("ref") else ""
+            lines.append(f"  @ {s['ts']}{ref_txt}")
+            for tid, txt in (s.get("tracks") or {}).items():
+                lines.append(f"    tr:{tid}: {txt if txt is not None else '-'}")
+    return "\n".join(lines)
+
+
 def render_quotes_text(data: dict[str, Any]) -> str:
     lines = [f"Matches: {data.get('total', 0)}"]
     for m in data.get("matches") or []:

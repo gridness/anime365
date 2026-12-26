@@ -13,6 +13,7 @@ import base64
 import json
 import time
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -220,7 +221,7 @@ async def test_ensure_first_available_skips_hardsub_404(tmp_path: Path) -> None:
     store = Store(settings.db_path)
     await store.open()
     try:
-        engine = SubtitleEngine(settings, store, FakeA365Subs())  # type: ignore[arg-type]
+        engine = SubtitleEngine(settings, store, cast(Any, FakeA365Subs()))
         trs = [
             Translation(
                 id=1, seriesId=10, episodeId=100, type="subJa", qualityType="bd", height=1080
@@ -479,7 +480,7 @@ async def test_compact_subtitles_index_all_translations_and_compact_quotes(tmp_p
             }
         ]
     )
-    ctx = AppContext(settings=settings, store=store, a365=FakeMultiSubA365())  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, store=store, a365=cast(Any, FakeMultiSubA365()))
     svc = Anime365Service(ctx)
     try:
         # 1. get_episode_subtitles compact + author_pattern + dual-sub alignment

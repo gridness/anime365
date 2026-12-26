@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib
 import re
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ from typing import Any, Literal
 
 import httpx
 import pysubs2
+from rapidfuzz import fuzz
 
 from anime365_cli.anime365_client import (
     Anime365Client,
@@ -44,6 +46,15 @@ WHITESPACE_RE = re.compile(r"\s+")
 JA_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+[\u3040-\u309f]*|[\u30a0-\u30ff]{2,}")
 EN_TOKEN_RE = re.compile(r"[a-z]+(?:'[a-z]+)?")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
+AD_URL_RE = re.compile(
+    r"(?:https?://\S+|vk\.com/\S+|t\.me/\S+|discord\.gg/\S+)",
+    re.IGNORECASE,
+)
+AD_TEXT_RE = re.compile(
+    r"(?:подписыв\w*|телеграм\w*|группа\s+вк|наш\s+сайт|перевод\s+выполнен|спонсор\w*)",
+    re.IGNORECASE,
+)
+NORM_ALNUM_RE = re.compile(r"[^\w]+", re.UNICODE)
 
 EN_STOPWORDS = frozenset(
     {
@@ -175,6 +186,15 @@ def parse_timestamp_to_ms(raw: str | int | float) -> int:
     raise ValueError(f"Unrecognized timestamp format: {raw!r}")
 
 
+def _load_ssa_file(raw_text: str, *, fmt: str | None = None) -> pysubs2.SSAFile:
+    try:
+        return pysubs2.SSAFile.from_string(raw_text)
+    except Exception:
+        if fmt:
+            return pysubs2.SSAFile.from_string(raw_text, format_=fmt)
+        raise
+
+
 def parse_and_clean_subtitles(
     raw_text: str,
     *,
@@ -182,13 +202,7 @@ def parse_and_clean_subtitles(
     fmt: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Parse ASS/VTT/SRT with pysubs2, stripping vector drawings, signs, and animation spam."""
-    try:
-        subs = pysubs2.SSAFile.from_string(raw_text)
-    except Exception:
-        if fmt:
-            subs = pysubs2.SSAFile.from_string(raw_text, format_=fmt)
-        else:
-            raise
+    subs = _load_ssa_file(raw_text, fmt=fmt)
     cleaned: list[dict[str, Any]] = []
     max_end = 0
 
@@ -225,11 +239,214 @@ def parse_and_clean_subtitles(
     return cleaned, max_end
 
 
+def analyze_raw_subtitle_metrics(
+    raw_text: str,
+    *,
+    fmt: str | None = None,
+    gap_threshold_ms: int = 45_000,
+) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+    """Compute structural quality metrics (gaps, signs, styles, ads, fingerprint) in one pass."""
+    subs = _load_ssa_file(raw_text, fmt=fmt)
+
+    total_events = 0
+    sign_lines_count = 0
+    styles_used: set[str] = set()
+    dialogue_lines: list[dict[str, Any]] = []
+    dialogue_max_end = 0
+    overall_max_end = 0
+    ad_candidates: list[tuple[int, bool, str]] = []
+
+    for ev in subs.events:
+        if ev.is_comment:
+            continue
+        total_events += 1
+        start_ms = int(ev.start)
+        end_ms = int(ev.end)
+        overall_max_end = max(overall_max_end, end_ms)
+        style = (ev.style or "").strip()
+        if style:
+            styles_used.add(style)
+        if VECTOR_DRAW_RE.search(ev.text or ""):
+            sign_lines_count += 1
+            continue
+        plain = WHITESPACE_RE.sub(" ", ev.plaintext.replace("\\N", " ").replace("\\n", " ")).strip()
+        if not plain:
+            continue
+        is_sign = bool(style and SIGN_STYLE_RE.search(style))
+        ad_candidates.append((start_ms, is_sign, plain))
+        if is_sign:
+            sign_lines_count += 1
+            continue
+
+        dialogue_max_end = max(dialogue_max_end, end_ms)
+        if (
+            dialogue_lines
+            and dialogue_lines[-1]["text"] == plain
+            and start_ms - dialogue_lines[-1]["end_ms"] <= 500
+        ):
+            dialogue_lines[-1]["end_ms"] = max(dialogue_lines[-1]["end_ms"], end_ms)
+            continue
+
+        dialogue_lines.append(
+            {
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "style": style or None,
+                "text": plain,
+            }
+        )
+
+    dialogue_lines.sort(key=lambda item: (item["start_ms"], item["end_ms"]))
+
+    first_ms = int(dialogue_lines[0]["start_ms"]) if dialogue_lines else 0
+    last_ms = dialogue_max_end if dialogue_lines else overall_max_end
+
+    # Restrict non-URL keyword ad hits to sign/credit styles or episode edges (first/last 90s).
+    ad_hits = 0
+    ad_samples: list[str] = []
+    for ev_start, is_sign, plain in ad_candidates:
+        near_edge = ev_start <= 90_000 or (last_ms > 0 and ev_start >= max(0, last_ms - 90_000))
+        if AD_URL_RE.search(plain) or ((is_sign or near_edge) and AD_TEXT_RE.search(plain)):
+            ad_hits += 1
+            snippet = plain[:120]
+            if len(ad_samples) < 3 and snippet not in ad_samples:
+                ad_samples.append(snippet)
+
+    # Track running max end_ms so overlapping simultaneous lines do not trigger false gaps.
+    large_gaps: list[dict[str, Any]] = []
+    max_gap_ms = 0
+    if dialogue_lines:
+        running_max_end = int(dialogue_lines[0]["end_ms"])
+        for row in dialogue_lines[1:]:
+            cur_start = int(row["start_ms"])
+            cur_end = int(row["end_ms"])
+            gap = cur_start - running_max_end
+            if gap > max_gap_ms:
+                max_gap_ms = gap
+            if gap >= gap_threshold_ms:
+                large_gaps.append(
+                    {
+                        "start": format_ms(running_max_end),
+                        "end": format_ms(cur_start),
+                        "duration_s": round(gap / 1000.0, 1),
+                    }
+                )
+            if cur_end > running_max_end:
+                running_max_end = cur_end
+    large_gaps.sort(key=lambda g: float(g["duration_s"]), reverse=True)
+
+    joined_norm = " ".join(
+        NORM_ALNUM_RE.sub(" ", str(row["text"]).lower()).strip() for row in dialogue_lines
+    )
+    joined_norm = WHITESPACE_RE.sub(" ", joined_norm).strip()
+
+    metrics = {
+        "dialogue_lines": len(dialogue_lines),
+        "sign_lines": sign_lines_count,
+        "total_events": total_events,
+        "styles_count": len(styles_used),
+        "first_ts": format_ms(first_ms) if dialogue_lines else None,
+        "last_ts": format_ms(last_ms) if last_ms else None,
+        "duration_s": round(last_ms / 1000.0, 1) if last_ms else 0.0,
+        "max_gap_s": round(max_gap_ms / 1000.0, 1) if max_gap_ms else 0.0,
+        "large_gaps": large_gaps[:8],
+        "ad_hits": ad_hits,
+        "ad_samples": ad_samples,
+    }
+    return metrics, dialogue_lines, joined_norm
+
+
+def _detect_duplicate_tracks(
+    results: list[tuple[dict[str, Any], list[dict[str, Any]], str]],
+) -> tuple[list[dict[str, Any]], dict[int, list[dict[str, Any]]], dict[int, int]]:
+    """Flag tracks with >=95% full-script similarity to an earlier higher-ranked track."""
+    seen_norms: list[tuple[int, str]] = []
+    track_rows: list[dict[str, Any]] = []
+    track_lines_by_tid: dict[int, list[dict[str, Any]]] = {}
+    duplicate_target_by_tid: dict[int, int] = {}
+
+    for row, lines, norm_text in results:
+        tid = int(row["translation_id"])
+        if row["status"] == "ok" and norm_text:
+            best_dup: tuple[int, float] | None = None
+            for prev_tid, prev_norm in seen_norms:
+                max_len = max(len(norm_text), len(prev_norm))
+                min_len = min(len(norm_text), len(prev_norm))
+                if max_len == 0 or (min_len / max_len) < 0.90:
+                    continue
+                sim = float(fuzz.ratio(norm_text, prev_norm, score_cutoff=95.0))
+                if sim >= 95.0 and (best_dup is None or sim > best_dup[1]):
+                    best_dup = (prev_tid, sim)
+            if best_dup is not None:
+                row["duplicate_of"] = best_dup[0]
+                row["similarity_pct"] = round(best_dup[1], 1)
+                if best_dup[1] >= 99.0:
+                    duplicate_target_by_tid[tid] = best_dup[0]
+            else:
+                seen_norms.append((tid, norm_text))
+            track_lines_by_tid[tid] = lines
+        track_rows.append(row)
+    return track_rows, track_lines_by_tid, duplicate_target_by_tid
+
+
+def _build_aligned_samples(
+    track_rows: list[dict[str, Any]],
+    track_lines_by_tid: dict[int, list[dict[str, Any]]],
+    duplicate_target_by_tid: dict[int, int],
+    *,
+    ref_lines: list[dict[str, Any]],
+    samples: int,
+) -> list[dict[str, Any]]:
+    """Extract evenly spaced timestamp-aligned dialogue samples across audited tracks."""
+    anchor_source = ref_lines or max(track_lines_by_tid.values(), key=len, default=[])
+    if samples <= 0 or not anchor_source:
+        return []
+
+    n_src = len(anchor_source)
+    lo = min(n_src - 1, max(0, int(n_src * 0.08)))
+    hi = max(lo, min(n_src - 1, int(n_src * 0.92)))
+    if samples == 1 or hi == lo:
+        indices = [lo]
+    else:
+        step = (hi - lo) / float(samples - 1)
+        indices = list(dict.fromkeys(round(lo + i * step) for i in range(samples)))
+
+    def _line_at(lines: list[dict[str, Any]], target_ms: int) -> str | None:
+        if not lines:
+            return None
+        overlapping = [r for r in lines if int(r["start_ms"]) <= target_ms <= int(r["end_ms"])]
+        if overlapping:
+            return str(overlapping[0]["text"])
+        best = min(lines, key=lambda r: abs(int(r["start_ms"]) - target_ms))
+        if abs(int(best["start_ms"]) - target_ms) <= 3000:
+            return str(best["text"])
+        return None
+
+    aligned: list[dict[str, Any]] = []
+    for idx in indices:
+        anchor = anchor_source[idx]
+        t_ms = int(anchor["start_ms"])
+        per_track: dict[str, str | None] = {}
+        for row in track_rows:
+            if row["status"] != "ok":
+                continue
+            tid = int(row["translation_id"])
+            if tid in duplicate_target_by_tid:
+                per_track[str(tid)] = f"={duplicate_target_by_tid[tid]}"
+            else:
+                per_track[str(tid)] = _line_at(track_lines_by_tid.get(tid, []), t_ms)
+        sample_entry: dict[str, Any] = {"ts": format_ms(t_ms), "tracks": per_track}
+        if ref_lines:
+            sample_entry["ref"] = str(anchor["text"])
+        aligned.append(sample_entry)
+    return aligned
+
+
 def tokenize_text(text: str, lang: str) -> list[str]:
     """Tokenize Japanese (optional fugashi, else pure-Python script runs) or English words."""
     if lang.lower().startswith("ja") or lang == "subJa":
         try:
-            import fugashi  # type: ignore[import-not-found]
+            fugashi = importlib.import_module("fugashi")
 
             tagger = _get_fugashi_tagger(fugashi)
             tokens: list[str] = []
@@ -698,6 +915,195 @@ class SubtitleEngine:
             "lines": window_lines,
         }
 
+    async def audit_episode_subtitles(
+        self,
+        *,
+        series_id: int | None = None,
+        anilist_id: int | None = None,
+        episode_number: int | None = None,
+        lang: Literal["subRu", "subEn", "subJa", "subUk"] = "subRu",
+        ref_lang: Literal["subEn", "subJa", "subRu", "subUk"] | None = "subEn",
+        translation_ids: list[int] | None = None,
+        max_tracks: int = 12,
+        gap_sec: int = 45,
+        samples: int = 6,
+    ) -> dict[str, Any]:
+        """Audit all subtitle tracks for an episode (stats, gaps, ads, dupes, samples)."""
+        resolved_sid = series_id or 0
+        resolved_ep_num = episode_number
+        ep_id = 0
+        all_ep_translations: list[Translation] = []
+
+        if translation_ids:
+            dedup_tids = list(dict.fromkeys(translation_ids))
+            total_matching = len(dedup_tids)
+            candidates = await asyncio.gather(
+                *(self.a365.get_translation_by_id(tid) for tid in dedup_tids[:max_tracks])
+            )
+            candidates_list = list(candidates)
+            if candidates_list:
+                first_tr = candidates_list[0]
+                if not resolved_sid and first_tr.series_id:
+                    resolved_sid = int(first_tr.series_id)
+                if not ep_id and first_tr.episode_id:
+                    ep_id = int(first_tr.episode_id)
+                if resolved_ep_num is None and first_tr.episode is not None:
+                    resolved_ep_num = parse_main_episode_int(first_tr.episode)
+                if anilist_id is None and first_tr.series is not None:
+                    anilist_id = first_tr.series.anilist_id
+        else:
+            if series_id is None or episode_number is None:
+                raise ValueError("Provide series_id + episode_number or explicit translation_ids.")
+            series = await self.a365.get_series_by_id(series_id)
+            episodes = series.episodes or []
+            ep = next((e for e in episodes if parse_main_episode_int(e) == episode_number), None)
+            if ep is None:
+                raise ValueError(
+                    f"Episode {episode_number} not found in Anime365 series {series_id}."
+                )
+            ep_id = int(ep.id)
+            all_ep_translations = await self.a365.get_translations_for_episodes([ep_id])
+            ranked = self.rank_subtitle_translations(all_ep_translations, lang_type=lang)
+            total_matching = len(ranked)
+            candidates_list = ranked[:max_tracks]
+
+        if not candidates_list:
+            raise ValueError(
+                f"{lang} subtitle tracks not found for series {resolved_sid} "
+                f"episode {resolved_ep_num}."
+            )
+
+        audited_types = {str(t.type) for t in candidates_list if t.type}
+        if translation_ids:
+            effective_lang = (
+                next(iter(audited_types))
+                if len(audited_types) == 1
+                else ("mixed" if audited_types else lang)
+            )
+        else:
+            effective_lang = lang
+
+        skip_ref = (not translation_ids and ref_lang == lang) or (
+            bool(translation_ids) and audited_types == {ref_lang}
+        )
+        if translation_ids and ref_lang and not skip_ref and ep_id:
+            all_ep_translations = await self.a365.get_translations_for_episodes(
+                [ep_id], translation_type=ref_lang
+            )
+
+        gap_threshold_ms = max(10, gap_sec) * 1000
+        sem = asyncio.Semaphore(4)
+
+        async def _audit_one(
+            tr: Translation,
+        ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+            tid = int(tr.id)
+            base_row: dict[str, Any] = {
+                "translation_id": tid,
+                "authors": tr.authors_summary,
+                "type": tr.type,
+                "quality_type": tr.quality_type,
+                "height": tr.height,
+            }
+            tr_ep_num = (
+                parse_main_episode_int(tr.episode)
+                if tr.episode is not None
+                else (None if translation_ids else resolved_ep_num)
+            )
+            tr_al_id = (
+                tr.series.anilist_id
+                if tr.series is not None and tr.series.anilist_id is not None
+                else (None if translation_ids else anilist_id)
+            )
+            async with sem:
+                try:
+                    doc, _ = await self.ensure_indexed(
+                        tr,
+                        anilist_id=tr_al_id,
+                        episode_int=tr_ep_num,
+                        include_signs=False,
+                        require_raw_file=True,
+                    )
+                    raw_path_str = doc.get("raw_path")
+                    if not raw_path_str or not Path(str(raw_path_str)).is_file():
+                        raise ValueError("Cached subtitle file unavailable.")
+                    raw_file = Path(str(raw_path_str))
+                    fmt_ext = raw_file.suffix.lstrip(".") or None
+                    raw_text = raw_file.read_text(encoding="utf-8", errors="replace")
+                    metrics, dialogue_lines, norm_text = analyze_raw_subtitle_metrics(
+                        raw_text, fmt=fmt_ext, gap_threshold_ms=gap_threshold_ms
+                    )
+                    base_row.update(
+                        {
+                            "status": "ok",
+                            "format": fmt_ext,
+                            "raw_path": str(raw_file),
+                            **metrics,
+                            "duplicate_of": None,
+                            "similarity_pct": None,
+                        }
+                    )
+                    return base_row, dialogue_lines, norm_text
+                except Exception as exc:
+                    base_row.update(
+                        {
+                            "status": "hardsub_or_unavailable",
+                            "error": str(exc)[:180],
+                        }
+                    )
+                    return base_row, [], ""
+
+        results = await asyncio.gather(*(_audit_one(tr) for tr in candidates_list))
+        track_rows, track_lines_by_tid, duplicate_target_by_tid = _detect_duplicate_tracks(
+            list(results)
+        )
+
+        # Optional reference track (e.g., subEn / subJa) for aligned side-by-side samples.
+        ref_meta: dict[str, Any] | None = None
+        ref_lines: list[dict[str, Any]] = []
+        if ref_lang and not skip_ref and all_ep_translations:
+            ref_candidates = self.rank_subtitle_translations(
+                all_ep_translations, lang_type=ref_lang
+            )
+            ref_hit = await self.ensure_first_available(
+                ref_candidates,
+                anilist_id=anilist_id,
+                episode_int=resolved_ep_num,
+                include_signs=False,
+                require_raw_file=True,
+            )
+            if ref_hit is not None:
+                ref_tr, ref_doc, ref_lines = ref_hit
+                ref_meta = {
+                    "translation_id": int(ref_tr.id),
+                    "lang": ref_tr.type,
+                    "quality_type": ref_tr.quality_type,
+                    "authors": ref_tr.authors_summary,
+                    "dialogue_lines": len(ref_lines),
+                    "raw_path": ref_doc.get("raw_path"),
+                }
+
+        aligned_samples = _build_aligned_samples(
+            track_rows,
+            track_lines_by_tid,
+            duplicate_target_by_tid,
+            ref_lines=ref_lines,
+            samples=samples,
+        )
+
+        return {
+            "series_id": resolved_sid,
+            "anilist_id": anilist_id,
+            "episode_number": resolved_ep_num,
+            "episode_id": ep_id,
+            "lang": effective_lang,
+            "reference": ref_meta,
+            "tracks_total": total_matching,
+            "tracks_audited": len(track_rows),
+            "tracks": track_rows,
+            "samples": aligned_samples,
+        }
+
     # ----- AniSkip OP/ED Chapters -----
 
     async def get_aniskip_times(
@@ -716,7 +1122,7 @@ class SubtitleEngine:
                 ("types[]", "recap"),
                 ("episodeLength", str(episode_length)),
             ]
-            resp = await client.get(url, params=params)
+            resp = await client.get(url, params=tuple(params))
             if resp.status_code != 200:
                 return []
             body = resp.json()

@@ -1,0 +1,69 @@
+[
+  {
+    "type": "TV",
+    "anidb_id": 1,
+    "anilist_id": 290,
+    "animecountdown_id": 36462,
+    "animenewsnetwork_id": 14,
+    "anime-planet_id": "crest-of-the-stars",
+    "anisearch_id": 3039,
+    "imdb_id": [
+      "tt0286390"
+    ],
+    "kitsu_id": 265,
+    "livechart_id": 4157,
+    "mal_id": 290,
+    "simkl_id": 36462,
+    "themoviedb_id": {
+      "tv": 26209
+    },
+    "tvdb_id": 72025,
+    "season": {
+      "tvdb": 1,
+      "tmdb": 1
+    }
+  },
+  {
+    "type": "MOVIE",
+    "anidb_id": 7,
+    "anilist_id": 164,
+    "animecountdown_id": 36228,
+    "animenewsnetwork_id": 197,
+    "anime-planet_id": "princess-mononoke",
+    "anisearch_id": 3320,
+    "imdb_id": [
+      "tt0119698"
+    ],
+    "kitsu_id": 142,
+    "livechart_id": 3081,
+    "mal_id": 164,
+    "simkl_id": 36228,
+    "themoviedb_id": {
+      "movie": [
+        128
+      ]
+    }
+  },
+  {
+    "type": "MOVIE",
+    "anidb_id": 1250,
+    "anilist_id": 1441,
+    "animecountdown_id": 37340,
+    "animenewsnetwork_id": 51,
+    "anime-planet_id": "night-on-the-galactic-railroad",
+    "anisearch_id": 1102,
+    "imdb_id": [
+      "tt1920940",
+      "tt0089206"
+    ],
+    "kitsu_id": 1294,
+    "livechart_id": 6241,
+    "mal_id": 1441,
+    "simkl_id": 37340,
+    "themoviedb_id": {
+      "movie": [
+        37585
+      ]
+    }
+  }
+]

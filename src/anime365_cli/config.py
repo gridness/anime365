@@ -99,13 +99,16 @@ def default_log_dir() -> Path:
     return Path(env_dir).expanduser() if env_dir else Path(user_log_dir(APP_NAME))
 
 
+_UNSET_PATH = Path("__UNSET__")
+
+
 @dataclass(slots=True)
 class Settings:
     """Runtime settings with platformdirs paths and OS Keychain / env secret resolution."""
 
-    data_dir: Path | None = None
-    cache_dir: Path | None = None
-    log_dir: Path | None = None
+    data_dir: Path = _UNSET_PATH
+    cache_dir: Path = _UNSET_PATH
+    log_dir: Path = _UNSET_PATH
     anime365_app_id: str = field(
         default_factory=lambda: os.environ.get("ANIME365_APP_ID") or DEFAULT_ANIME365_APP_ID
     )
@@ -134,46 +137,39 @@ class Settings:
     _anilist_username_override: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        custom_data = self.data_dir is not None
-        if self.data_dir is None:
+        custom_data = self.data_dir is not None and self.data_dir is not _UNSET_PATH
+        if not custom_data:
             self.data_dir = default_data_dir()
-        if self.cache_dir is None:
+        if self.cache_dir is None or self.cache_dir is _UNSET_PATH:
             self.cache_dir = self.data_dir if custom_data else default_cache_dir()
-        if self.log_dir is None:
+        if self.log_dir is None or self.log_dir is _UNSET_PATH:
             self.log_dir = self.data_dir if custom_data else default_log_dir()
 
     @property
     def db_path(self) -> Path:
-        assert self.data_dir is not None
         return self.data_dir / "state.db"
 
     @property
     def config_path(self) -> Path:
-        assert self.data_dir is not None
         return self.data_dir / "config.json"
 
     @property
     def subs_dir(self) -> Path:
-        assert self.cache_dir is not None
         return self.cache_dir / "subtitles"
 
     @property
     def clips_dir(self) -> Path:
-        assert self.cache_dir is not None
         return self.cache_dir / "clips"
 
     @property
     def frames_dir(self) -> Path:
-        assert self.cache_dir is not None
         return self.cache_dir / "frames"
 
     @property
     def daemon_log_path(self) -> Path:
-        assert self.log_dir is not None
         return self.log_dir / "sync-daemon.log"
 
     def ensure_dirs(self) -> None:
-        assert self.data_dir is not None and self.cache_dir is not None and self.log_dir is not None
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.subs_dir.mkdir(parents=True, exist_ok=True)

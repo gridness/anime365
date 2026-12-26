@@ -742,7 +742,7 @@ class SyncEngine:
                 norm_a365_status = AL_TO_A365_STATUS[up]
             elif low in A365_TO_AL_STATUS:
                 norm_al_status = A365_TO_AL_STATUS[low]
-                norm_a365_status = "watching" if low == "rewatching" else low  # type: ignore[assignment]
+                norm_a365_status = AL_TO_A365_STATUS[norm_al_status]
             else:
                 raise ValueError(
                     f"Unknown status '{status}'. Expected AniList "

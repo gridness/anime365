@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -263,7 +263,7 @@ async def test_ensure_indexed_with_signs_does_not_pollute_fts(tmp_path: Path) ->
     store = Store(settings.db_path)
     await store.open()
     try:
-        engine = SubtitleEngine(settings, store, FakeA365())  # type: ignore[arg-type]
+        engine = SubtitleEngine(settings, store, cast(Any, FakeA365()))
         tr = Translation(id=4242, seriesId=10, episodeId=100, type="subRu", qualityType="bd")
 
         # First fetch WITH include_signs=True
@@ -322,7 +322,7 @@ async def test_matrix_cache_version_invalidates_stale_unversioned_entry(tmp_path
             {"series_id": 30071, "is_airing": False, "has_bd": True, "checked_at": 9999999999},
             is_airing=False,
         )
-        ctx = AppContext(settings=settings, store=store, a365=FakeA365())  # type: ignore[arg-type]
+        ctx = AppContext(settings=settings, store=store, a365=cast(Any, FakeA365()))
         matrix = await ctx.watchability.get_series_release_matrix(30071)
         assert calls == 1
         assert matrix["matrix_version"] == MATRIX_CACHE_VERSION
@@ -393,7 +393,7 @@ def test_cli_standalone_tid_play_stream_url_and_show_full_scan(
             _anime365_token_override="tok",
             _anilist_token_override="",
         )
-        return AppContext(settings=cfg, a365=FakeA365())  # type: ignore[arg-type]
+        return AppContext(settings=cfg, a365=cast(Any, FakeA365()))
 
     monkeypatch.setattr(cli_mod, "_create_context", make_ctx)
 

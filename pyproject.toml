@@ -63,12 +63,17 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "respx>=0.22.0",
     "ruff>=0.9.0",
+    "ty>=1.5.0",
 ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "live: read-only live API and local player/ffmpeg smoke checks (run via `just smoke`)",
+]
+addopts = "-m 'not live'"
 
 [tool.ruff]
 target-version = "py312"

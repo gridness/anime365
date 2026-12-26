@@ -575,7 +575,7 @@ class Anime365Client:
             try:
                 resp = await self._http.get(
                     url,
-                    params=query,
+                    params=tuple(query),
                     headers={"User-Agent": self.settings.user_agent},
                 )
                 if 300 <= resp.status_code < 400:

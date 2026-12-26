@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from typer.testing import CliRunner
@@ -265,7 +265,7 @@ async def test_play_progressive_fallback_and_per_episode_prefs(tmp_path: Path) -
 
     settings = Settings(data_dir=tmp_path, use_keyring=False, _anime365_token_override="tok")
     store = Store(settings.db_path)
-    ctx = AppContext(settings=settings, store=store, a365=FakeDxDA365())  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, store=store, a365=cast(Any, FakeDxDA365()))
     svc = Anime365Service(ctx)
     try:
         # 1. Bug regression: pref (subRu + HSTeam + bd) on ep 8 must NOT fall back to voiceRu!
@@ -435,7 +435,7 @@ async def test_pref_min_height_used_for_embed_fallback(tmp_path: Path) -> None:
 
     settings = Settings(data_dir=tmp_path, use_keyring=False, _anime365_token_override="tok")
     store = Store(settings.db_path)
-    ctx = AppContext(settings=settings, store=store, a365=FakeMinHeightA365())  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, store=store, a365=cast(Any, FakeMinHeightA365()))
     svc = Anime365Service(ctx)
     try:
         await svc.manage_studio_preferences(

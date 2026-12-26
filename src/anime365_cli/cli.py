@@ -41,6 +41,7 @@ from anime365_cli.cli_output import (
     render_search_text,
     render_skill_text,
     render_status_text,
+    render_subs_audit_text,
     render_subs_text,
 )
 
@@ -100,7 +101,9 @@ def _make_app(help_text: str, *, no_args_is_help: bool = True) -> typer.Typer:
 app = _make_app(
     "AI-first Anime365 (Smotret-Anime) + AniList CLI, 2-way sync daemon, and subtitle toolkit."
 )
-subs_app = _make_app("Public subtitle fetch, SQLite FTS5 indexing, quote search, and difficulty.")
+subs_app = _make_app(
+    "Public subtitle fetch, episode audit/diff, SQLite FTS5 indexing, quotes, and difficulty."
+)
 plan_app = _make_app("Backlog watchability, ongoing release radar, and franchise sequel audit.")
 prefs_app = _make_app(
     "Manage global and per-show studio, quality, and resolution preferences.",
@@ -1096,6 +1099,82 @@ def cmd_subs_get(
         text=text,
         pretty=pretty,
         text_renderer=render_subs_text,
+    )
+
+
+@subs_app.command("audit")
+def cmd_subs_audit(
+    query: Annotated[str | None, typer.Argument(help="Anime title query.")] = None,
+    ep: Annotated[int | None, typer.Option("--ep", min=1, help="Episode number.")] = None,
+    al: Annotated[int | None, typer.Option("--al", help="AniList media ID.")] = None,
+    a365: Annotated[int | None, typer.Option("--a365", help="Anime365 series ID.")] = None,
+    mal: Annotated[int | None, typer.Option("--mal", help="MyAnimeList ID.")] = None,
+    lang: Annotated[
+        SubLangType, typer.Option("--lang", help="Target subtitle language to audit.")
+    ] = "subRu",
+    ref_lang: Annotated[
+        Literal["subEn", "subJa", "subRu", "subUk", "none"],
+        typer.Option(
+            "--ref-lang", help="Reference subtitle language for aligned samples, or 'none'."
+        ),
+    ] = "subEn",
+    tids: Annotated[
+        str | None,
+        typer.Option("--tids", help="Comma-separated translation IDs to compare directly."),
+    ] = None,
+    max_tracks: Annotated[
+        int, typer.Option("--max-tracks", min=1, max=40, help="Max tracks to audit.")
+    ] = 12,
+    gap_sec: Annotated[
+        int, typer.Option("--gap-sec", min=10, max=600, help="Flag dialogue gaps >= N seconds.")
+    ] = 45,
+    samples: Annotated[
+        int,
+        typer.Option(
+            "--samples", min=0, max=20, help="Aligned dialogue sample points (0 disables)."
+        ),
+    ] = 6,
+    text: TextOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    """Audit all subtitle tracks on an episode (gaps, signs, ads, dupes, aligned samples)."""
+    parsed_tids: list[int] | None = None
+    if tids is not None:
+        try:
+            parsed_tids = _parse_id_list([tids], "--tids")
+        except ValueError as exc:
+            emit_error(exc, text=text)
+        if not parsed_tids or any(tid <= 0 for tid in parsed_tids):
+            emit_error(
+                ValueError("--tids must contain one or more positive integer IDs."),
+                text=text,
+            )
+    if not parsed_tids and not any(v is not None for v in (query, al, a365, mal)):
+        emit_error(
+            ValueError("Specify an anime (`query`/`--a365`/`--al`/`--mal`) or `--tids`."),
+            text=text,
+        )
+    ep_num = ep if ep is not None else (None if parsed_tids else 1)
+    resolved_ref: Literal["subEn", "subJa", "subRu", "subUk"] | None = (
+        None if ref_lang == "none" else ref_lang
+    )
+    _run_service(
+        lambda svc: svc.audit_episode_subtitles(
+            episode_number=ep_num,
+            anilist_id=al,
+            series_id=a365,
+            mal_id=mal,
+            query=query,
+            lang=lang,
+            ref_lang=resolved_ref,
+            translation_ids=parsed_tids,
+            max_tracks=max_tracks,
+            gap_sec=gap_sec,
+            samples=samples,
+        ),
+        text=text,
+        pretty=pretty,
+        text_renderer=render_subs_audit_text,
     )
 
 

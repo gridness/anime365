@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -478,7 +479,7 @@ async def apply_migrations(
                     await migration.fn(conn)
                 if migration.disable_foreign_keys:
                     async with conn.execute("PRAGMA foreign_key_check;") as cur:
-                        violations = await cur.fetchall()
+                        violations = list(await cur.fetchall())
                     if violations:
                         raise RuntimeError(
                             f"Migration v{migration.version} ({migration.name}) "
@@ -575,6 +576,7 @@ class Store:
         self.db_path = db_path
         self._migrations: tuple[Migration, ...] = tuple(migrations)
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
 
     async def open(self) -> None:
         if self._conn is not None:
@@ -1171,69 +1173,70 @@ class Store:
     ) -> dict[str, Any]:
         char_count = sum(len(line["text"]) for line in lines)
         now = _now()
-        try:
-            await self.conn.execute(
-                "DELETE FROM subtitle_lines WHERE translation_id = ?", (translation_id,)
-            )
-            await self.conn.execute(
-                """
-                INSERT INTO subtitle_docs(
-                    translation_id, series_id, anilist_id, episode_id, episode_int,
-                    lang, quality_type, authors, line_count, char_count, duration_ms,
-                    raw_path, indexed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(translation_id) DO UPDATE SET
-                    series_id=excluded.series_id,
-                    anilist_id=excluded.anilist_id,
-                    episode_id=excluded.episode_id,
-                    episode_int=excluded.episode_int,
-                    lang=excluded.lang,
-                    quality_type=excluded.quality_type,
-                    authors=excluded.authors,
-                    line_count=excluded.line_count,
-                    char_count=excluded.char_count,
-                    duration_ms=excluded.duration_ms,
-                    raw_path=excluded.raw_path,
-                    indexed_at=excluded.indexed_at
-                """,
-                (
-                    translation_id,
-                    series_id,
-                    anilist_id,
-                    episode_id,
-                    episode_int,
-                    lang,
-                    quality_type,
-                    authors,
-                    len(lines),
-                    char_count,
-                    duration_ms,
-                    raw_path,
-                    now,
-                ),
-            )
-            await self.conn.executemany(
-                """
-                INSERT INTO subtitle_lines(
-                    translation_id, line_index, start_ms, end_ms, style, text
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                [
+        async with self._write_lock:
+            try:
+                await self.conn.execute(
+                    "DELETE FROM subtitle_lines WHERE translation_id = ?", (translation_id,)
+                )
+                await self.conn.execute(
+                    """
+                    INSERT INTO subtitle_docs(
+                        translation_id, series_id, anilist_id, episode_id, episode_int,
+                        lang, quality_type, authors, line_count, char_count, duration_ms,
+                        raw_path, indexed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(translation_id) DO UPDATE SET
+                        series_id=excluded.series_id,
+                        anilist_id=excluded.anilist_id,
+                        episode_id=excluded.episode_id,
+                        episode_int=excluded.episode_int,
+                        lang=excluded.lang,
+                        quality_type=excluded.quality_type,
+                        authors=excluded.authors,
+                        line_count=excluded.line_count,
+                        char_count=excluded.char_count,
+                        duration_ms=excluded.duration_ms,
+                        raw_path=excluded.raw_path,
+                        indexed_at=excluded.indexed_at
+                    """,
                     (
                         translation_id,
-                        idx,
-                        int(line["start_ms"]),
-                        int(line["end_ms"]),
-                        line.get("style"),
-                        line["text"],
-                    )
-                    for idx, line in enumerate(lines)
-                ],
-            )
-            await self.conn.commit()
-        except Exception:
-            await self.conn.rollback()
-            raise
+                        series_id,
+                        anilist_id,
+                        episode_id,
+                        episode_int,
+                        lang,
+                        quality_type,
+                        authors,
+                        len(lines),
+                        char_count,
+                        duration_ms,
+                        raw_path,
+                        now,
+                    ),
+                )
+                await self.conn.executemany(
+                    """
+                    INSERT INTO subtitle_lines(
+                        translation_id, line_index, start_ms, end_ms, style, text
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            translation_id,
+                            idx,
+                            int(line["start_ms"]),
+                            int(line["end_ms"]),
+                            line.get("style"),
+                            line["text"],
+                        )
+                        for idx, line in enumerate(lines)
+                    ],
+                )
+                await self.conn.commit()
+            except Exception:
+                await self.conn.rollback()
+                raise
         return {
             "translation_id": translation_id,
             "series_id": series_id,

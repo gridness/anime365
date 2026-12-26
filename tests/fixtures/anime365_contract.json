@@ -1,0 +1,679 @@
+{
+  "series": {
+    "id": 30071,
+    "aniDbId": 17564,
+    "animeNewsNetworkId": 26195,
+    "fansubsId": 7158,
+    "imdbId": 0,
+    "worldArtId": 11431,
+    "isActive": 1,
+    "isAiring": 0,
+    "isHentai": 0,
+    "links": [
+      {
+        "title": "World Art",
+        "url": "http://www.world-art.ru/animation/animation.php?id=11431"
+      },
+      {
+        "title": "Шикимори",
+        "url": "https://shikimori.io/animes/52701"
+      },
+      {
+        "title": "MyAnimeList",
+        "url": "https://myanimelist.net/anime/52701"
+      },
+      {
+        "title": "AniList",
+        "url": "https://anilist.co/anime/153518"
+      },
+      {
+        "title": "AniDb ",
+        "url": "https://anidb.net/perl-bin/animedb.pl?show=anime&aid=17564"
+      },
+      {
+        "title": "Anime News Network",
+        "url": "https://www.animenewsnetwork.com/encyclopedia/anime.php?id=26195"
+      },
+      {
+        "title": "Kage Project",
+        "url": "http://fansubs.ru/base.php?id=7158"
+      },
+      {
+        "url": "https://natalie.mu/comic/anime/554",
+        "title": "natalie"
+      },
+      {
+        "url": "https://en.wikipedia.org/wiki/Delicious_in_Dungeon",
+        "title": "википедия (en)"
+      },
+      {
+        "url": "https://ja.wikipedia.org/wiki/%E3%83%80%E3%83%B3%E3%82%B8%E3%83%A7%E3%83%B3%E9%A3%AF",
+        "title": "википедия (ja)"
+      },
+      {
+        "url": "https://ru.wikipedia.org/wiki/Delicious_in_Dungeon",
+        "title": "википедия (ru)"
+      },
+      {
+        "url": "https://www.allcinema.net/cinema/389634",
+        "title": "allcinema"
+      },
+      {
+        "url": "https://cal.syoboi.jp/tid/6940/time",
+        "title": "syoboi"
+      },
+      {
+        "url": "https://seesaawiki.jp/w/radioi_34/d/%a5%c0%a5%f3%a5%b8%a5%e7%a5%f3%c8%d3",
+        "title": "seesaa"
+      },
+      {
+        "url": "https://anilist.co/anime/153518/Dungeon-Meshi",
+        "title": "anilist"
+      }
+    ],
+    "myAnimeListId": 52701,
+    "anilistId": 153518,
+    "myAnimeListScore": 8.58,
+    "worldArtScore": -1,
+    "worldArtTopPlace": null,
+    "numberOfEpisodes": 24,
+    "season": "Зима 2024",
+    "year": 2024,
+    "type": "tv",
+    "typeTitle": "ТВ сериал",
+    "titles": {
+      "ru": "Подземелье вкусностей",
+      "romaji": "Dungeon Meshi",
+      "en": "Delicious in Dungeon",
+      "ja": "ダンジョン飯"
+    },
+    "posterUrl": "https://smotret-anime.app/posters/30071.7727978854.jpg",
+    "posterUrlSmall": "https://smotret-anime.app/posters/30071.7727978854.200x600.0.jpg",
+    "titleLines": [
+      "Подземелье вкусностей",
+      "Dungeon Meshi"
+    ],
+    "allTitles": [
+      "Подземелье вкусностей",
+      "Dungeon Meshi",
+      "Подземелье вкусностей [ТВ-1]",
+      "Delicious in Dungeon",
+      "ダンジョン飯",
+      "Dungeon Dining",
+      "Dungeon Food",
+      "Dungeon Meal",
+      "Tragones y Mazmorras",
+      "Gloutons et Dragons",
+      "던전밥",
+      "สูตรลับตำรับดันเจียน",
+      "Mỹ vị hầm ngục",
+      "迷宫饭",
+      "מבוכים ומטעמים",
+      "Dunmeshi",
+      "Labužníci v kobce",
+      "طعام الدهليز اللذيذ",
+      "Підземелля смакоти"
+    ],
+    "title": "Подземелье вкусностей / Dungeon Meshi",
+    "url": "https://smotret-anime.co/catalog/dungeon-meshi-30071",
+    "descriptions": [
+      {
+        "source": "shikimori.me",
+        "value": "«Голод не тётка — пирожка не поднесёт» — эту истину не понаслышке знает любой авантюрист, бывающий в подземелье и вынужденный таскать с собой огромный запас провианта. Это довольно серьёзная проблема, ведь количество еды полностью диктует длительность путешествия. Мало того, в подземелье на каждом шагу встречаются опасности и кровожадные монстры, готовые слопать зазевавшегося искателя приключений вместе с потрохами, снаряжением и товарищами. В таких условиях чаще приходится беспокоиться не о еде, а о том, чтобы не стать ею.Именно эта напасть случилась с сестрой Лая Тордена, Фалин, угодившей в пасть дракона. К счастью, маги-воскресители работают исправно, так что Фалин вполне можно спасти, но действовать необходимо в большой спешке. Понимая, что нужно торопиться, Лай, едва выведя свой отряд наружу, отправился назад, приняв решение не тратить время на закупку продовольствия.Вполне логично, вот только сестроядный дракон обитает аж на третьем этаже подземелья. Путь туда неблизкий, а оздоровительное голодание в условиях постоянных сражений не вариант. Что же делать? Ответ прост: пора осознать, что необязательно любить монстров, главное — уметь их правильно готовить!",
+        "updatedDateTime": "2023-12-04 06:49:10"
+      }
+    ],
+    "episodes": [
+      {
+        "id": 319787,
+        "episodeFull": "Трейлер",
+        "episodeInt": 1,
+        "episodeTitle": "",
+        "episodeType": "preview",
+        "firstUploadedDateTime": "2024-01-11 21:17:08",
+        "isActive": 1,
+        "isFirstUploaded": 1,
+        "seriesId": 30071
+      },
+      {
+        "id": 304698,
+        "episodeFull": "1 серия",
+        "episodeInt": 1,
+        "episodeTitle": "",
+        "episodeType": "tv",
+        "firstUploadedDateTime": "2024-01-04 16:45:24",
+        "isActive": 1,
+        "isFirstUploaded": 1,
+        "seriesId": 30071
+      }
+    ],
+    "genres": [
+      {
+        "id": 4,
+        "title": "Комедия",
+        "url": "https://smotret-anime.app/anime/genres/4-komediya"
+      },
+      {
+        "id": 10,
+        "title": "Фэнтези",
+        "url": "https://smotret-anime.app/anime/genres/10-fentezi"
+      },
+      {
+        "id": 47,
+        "title": "Гурман",
+        "url": "https://smotret-anime.app/anime/genres/47-gurman"
+      },
+      {
+        "id": 42,
+        "title": "Сейнен",
+        "url": "https://smotret-anime.app/anime/genres/42-seynen"
+      },
+      {
+        "id": 2,
+        "title": "Приключения",
+        "url": "https://smotret-anime.app/anime/genres/2-priklyucheniya"
+      }
+    ]
+  },
+  "translations": [
+    {
+      "id": 4608115,
+      "addedDateTime": "2024-01-05 14:52:53",
+      "activeDateTime": "2026-08-04 00:40:43",
+      "authorsList": [
+        "Kazoku Project"
+      ],
+      "fansubsTranslationId": 0,
+      "isActive": 1,
+      "priority": 113470,
+      "qualityType": "tv",
+      "type": "subRu",
+      "typeKind": "sub",
+      "typeLang": "ru",
+      "updatedDateTime": "2026-08-04 00:40:43",
+      "title": "1 серия Подземелье вкусностей / Dungeon Meshi русские субтитры от Kazoku Project",
+      "seriesId": 30071,
+      "episodeId": 304698,
+      "url": "https://smotret-anime.co/catalog/dungeon-meshi-30071/1-seriya-304698/russkie-subtitry-4608115",
+      "embedUrl": "https://smotret-anime.co/translations/embed/4608115",
+      "authorsSummary": "Kazoku Project",
+      "episode": {
+        "id": 304698,
+        "episodeFull": "1 серия",
+        "episodeInt": 1,
+        "episodeTitle": "",
+        "episodeType": "tv",
+        "firstUploadedDateTime": "2024-01-04 16:45:24",
+        "isActive": 1,
+        "isFirstUploaded": 1,
+        "seriesId": 30071
+      },
+      "series": {
+        "id": 30071,
+        "aniDbId": 17564,
+        "animeNewsNetworkId": 26195,
+        "fansubsId": 7158,
+        "imdbId": 0,
+        "worldArtId": 11431,
+        "isActive": 1,
+        "isAiring": 0,
+        "isHentai": 0,
+        "links": [
+          {
+            "title": "World Art",
+            "url": "http://www.world-art.ru/animation/animation.php?id=11431"
+          },
+          {
+            "title": "Шикимори",
+            "url": "https://shikimori.io/animes/52701"
+          },
+          {
+            "title": "MyAnimeList",
+            "url": "https://myanimelist.net/anime/52701"
+          },
+          {
+            "title": "AniList",
+            "url": "https://anilist.co/anime/153518"
+          },
+          {
+            "title": "AniDb ",
+            "url": "https://anidb.net/perl-bin/animedb.pl?show=anime&aid=17564"
+          },
+          {
+            "title": "Anime News Network",
+            "url": "https://www.animenewsnetwork.com/encyclopedia/anime.php?id=26195"
+          },
+          {
+            "title": "Kage Project",
+            "url": "http://fansubs.ru/base.php?id=7158"
+          },
+          {
+            "url": "https://natalie.mu/comic/anime/554",
+            "title": "natalie"
+          },
+          {
+            "url": "https://en.wikipedia.org/wiki/Delicious_in_Dungeon",
+            "title": "википедия (en)"
+          },
+          {
+            "url": "https://ja.wikipedia.org/wiki/%E3%83%80%E3%83%B3%E3%82%B8%E3%83%A7%E3%83%B3%E9%A3%AF",
+            "title": "википедия (ja)"
+          },
+          {
+            "url": "https://ru.wikipedia.org/wiki/Delicious_in_Dungeon",
+            "title": "википедия (ru)"
+          },
+          {
+            "url": "https://www.allcinema.net/cinema/389634",
+            "title": "allcinema"
+          },
+          {
+            "url": "https://cal.syoboi.jp/tid/6940/time",
+            "title": "syoboi"
+          },
+          {
+            "url": "https://seesaawiki.jp/w/radioi_34/d/%a5%c0%a5%f3%a5%b8%a5%e7%a5%f3%c8%d3",
+            "title": "seesaa"
+          },
+          {
+            "url": "https://anilist.co/anime/153518/Dungeon-Meshi",
+            "title": "anilist"
+          }
+        ],
+        "myAnimeListId": 52701,
+        "anilistId": 153518,
+        "myAnimeListScore": 8.58,
+        "worldArtScore": -1,
+        "worldArtTopPlace": null,
+        "numberOfEpisodes": 24,
+        "season": "Зима 2024",
+        "year": 2024,
+        "type": "tv",
+        "typeTitle": "ТВ сериал",
+        "titles": {
+          "ru": "Подземелье вкусностей",
+          "romaji": "Dungeon Meshi",
+          "ja": "ダンジョン飯",
+          "en": "Delicious in Dungeon"
+        },
+        "posterUrl": "https://smotret-anime.app/posters/30071.7727978854.jpg",
+        "posterUrlSmall": "https://smotret-anime.app/posters/30071.7727978854.200x600.0.jpg",
+        "titleLines": [
+          "Подземелье вкусностей",
+          "Dungeon Meshi"
+        ],
+        "allTitles": [
+          "Подземелье вкусностей",
+          "Dungeon Meshi",
+          "Подземелье вкусностей [ТВ-1]",
+          "ダンジョン飯",
+          "Delicious in Dungeon",
+          "Dungeon Food",
+          "Dungeon Dining",
+          "迷宫饭",
+          "מבוכים ומטעמים",
+          "Dunmeshi",
+          "Labužníci v kobce",
+          "طعام الدهليز اللذيذ",
+          "Підземелля смакоти",
+          "Dungeon Meal",
+          "Tragones y Mazmorras",
+          "Gloutons et Dragons",
+          "던전밥",
+          "สูตรลับตำรับดันเจียน",
+          "Mỹ vị hầm ngục"
+        ],
+        "title": "Подземелье вкусностей / Dungeon Meshi",
+        "url": "https://smotret-anime.co/catalog/dungeon-meshi-30071"
+      },
+      "duration": 1617.516,
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "id": 5585919,
+      "addedDateTime": "2025-11-04 21:44:17",
+      "activeDateTime": "2025-11-04 21:45:01",
+      "authorsList": [
+        "AniLibria"
+      ],
+      "fansubsTranslationId": 0,
+      "isActive": 1,
+      "priority": 113931,
+      "qualityType": "bd",
+      "type": "subRu",
+      "typeKind": "sub",
+      "typeLang": "ru",
+      "updatedDateTime": "2025-11-04 21:45:01",
+      "title": "1 серия Подземелье вкусностей / Dungeon Meshi русские субтитры от AniLibria (BD)",
+      "seriesId": 30071,
+      "episodeId": 304698,
+      "url": "https://smotret-anime.co/catalog/dungeon-meshi-30071/1-seriya-304698/russkie-subtitry-5585919",
+      "embedUrl": "https://smotret-anime.co/translations/embed/5585919",
+      "authorsSummary": "AniLibria",
+      "episode": {
+        "id": 304698,
+        "episodeFull": "1 серия",
+        "episodeInt": 1,
+        "episodeTitle": "",
+        "episodeType": "tv",
+        "firstUploadedDateTime": "2024-01-04 16:45:24",
+        "isActive": 1,
+        "isFirstUploaded": 1,
+        "seriesId": 30071
+      },
+      "series": {
+        "id": 30071,
+        "aniDbId": 17564,
+        "animeNewsNetworkId": 26195,
+        "fansubsId": 7158,
+        "imdbId": 0,
+        "worldArtId": 11431,
+        "isActive": 1,
+        "isAiring": 0,
+        "isHentai": 0,
+        "links": [
+          {
+            "title": "World Art",
+            "url": "http://www.world-art.ru/animation/animation.php?id=11431"
+          },
+          {
+            "title": "Шикимори",
+            "url": "https://shikimori.io/animes/52701"
+          },
+          {
+            "title": "MyAnimeList",
+            "url": "https://myanimelist.net/anime/52701"
+          },
+          {
+            "title": "AniList",
+            "url": "https://anilist.co/anime/153518"
+          },
+          {
+            "title": "AniDb ",
+            "url": "https://anidb.net/perl-bin/animedb.pl?show=anime&aid=17564"
+          },
+          {
+            "title": "Anime News Network",
+            "url": "https://www.animenewsnetwork.com/encyclopedia/anime.php?id=26195"
+          },
+          {
+            "title": "Kage Project",
+            "url": "http://fansubs.ru/base.php?id=7158"
+          },
+          {
+            "url": "https://natalie.mu/comic/anime/554",
+            "title": "natalie"
+          },
+          {
+            "url": "https://en.wikipedia.org/wiki/Delicious_in_Dungeon",
+            "title": "википедия (en)"
+          },
+          {
+            "url": "https://ja.wikipedia.org/wiki/%E3%83%80%E3%83%B3%E3%82%B8%E3%83%A7%E3%83%B3%E9%A3%AF",
+            "title": "википедия (ja)"
+          },
+          {
+            "url": "https://ru.wikipedia.org/wiki/Delicious_in_Dungeon",
+            "title": "википедия (ru)"
+          },
+          {
+            "url": "https://www.allcinema.net/cinema/389634",
+            "title": "allcinema"
+          },
+          {
+            "url": "https://cal.syoboi.jp/tid/6940/time",
+            "title": "syoboi"
+          },
+          {
+            "url": "https://seesaawiki.jp/w/radioi_34/d/%a5%c0%a5%f3%a5%b8%a5%e7%a5%f3%c8%d3",
+            "title": "seesaa"
+          },
+          {
+            "url": "https://anilist.co/anime/153518/Dungeon-Meshi",
+            "title": "anilist"
+          }
+        ],
+        "myAnimeListId": 52701,
+        "anilistId": 153518,
+        "myAnimeListScore": 8.58,
+        "worldArtScore": -1,
+        "worldArtTopPlace": null,
+        "numberOfEpisodes": 24,
+        "season": "Зима 2024",
+        "year": 2024,
+        "type": "tv",
+        "typeTitle": "ТВ сериал",
+        "titles": {
+          "ru": "Подземелье вкусностей",
+          "romaji": "Dungeon Meshi",
+          "ja": "ダンジョン飯",
+          "en": "Delicious in Dungeon"
+        },
+        "posterUrl": "https://smotret-anime.app/posters/30071.7727978854.jpg",
+        "posterUrlSmall": "https://smotret-anime.app/posters/30071.7727978854.200x600.0.jpg",
+        "titleLines": [
+          "Подземелье вкусностей",
+          "Dungeon Meshi"
+        ],
+        "allTitles": [
+          "Подземелье вкусностей",
+          "Dungeon Meshi",
+          "Подземелье вкусностей [ТВ-1]",
+          "ダンジョン飯",
+          "Delicious in Dungeon",
+          "Dungeon Food",
+          "Dungeon Dining",
+          "迷宫饭",
+          "מבוכים ומטעמים",
+          "Dunmeshi",
+          "Labužníci v kobce",
+          "طعام الدهليز اللذيذ",
+          "Підземелля смакоти",
+          "Dungeon Meal",
+          "Tragones y Mazmorras",
+          "Gloutons et Dragons",
+          "던전밥",
+          "สูตรลับตำรับดันเจียน",
+          "Mỹ vị hầm ngục"
+        ],
+        "title": "Подземелье вкусностей / Dungeon Meshi",
+        "url": "https://smotret-anime.co/catalog/dungeon-meshi-30071"
+      },
+      "duration": 1531.03,
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "id": 5547465,
+      "addedDateTime": "2025-10-03 10:09:33",
+      "activeDateTime": "2025-10-04 02:03:51",
+      "authorsList": [
+        "Sanae"
+      ],
+      "fansubsTranslationId": 13494,
+      "isActive": 1,
+      "priority": 113861,
+      "qualityType": "bd",
+      "type": "subRu",
+      "typeKind": "sub",
+      "typeLang": "ru",
+      "updatedDateTime": "2025-10-04 02:03:51",
+      "title": "1 серия Подземелье вкусностей / Dungeon Meshi русские субтитры от Sanae (BD)",
+      "seriesId": 30071,
+      "episodeId": 304698,
+      "url": "https://smotret-anime.co/catalog/dungeon-meshi-30071/1-seriya-304698/russkie-subtitry-5547465",
+      "embedUrl": "https://smotret-anime.co/translations/embed/5547465",
+      "authorsSummary": "Sanae",
+      "episode": {
+        "id": 304698,
+        "episodeFull": "1 серия",
+        "episodeInt": 1,
+        "episodeTitle": "",
+        "episodeType": "tv",
+        "firstUploadedDateTime": "2024-01-04 16:45:24",
+        "isActive": 1,
+        "isFirstUploaded": 1,
+        "seriesId": 30071
+      },
+      "series": {
+        "id": 30071,
+        "aniDbId": 17564,
+        "animeNewsNetworkId": 26195,
+        "fansubsId": 7158,
+        "imdbId": 0,
+        "worldArtId": 11431,
+        "isActive": 1,
+        "isAiring": 0,
+        "isHentai": 0,
+        "links": [
+          {
+            "title": "World Art",
+            "url": "http://www.world-art.ru/animation/animation.php?id=11431"
+          },
+          {
+            "title": "Шикимори",
+            "url": "https://shikimori.io/animes/52701"
+          },
+          {
+            "title": "MyAnimeList",
+            "url": "https://myanimelist.net/anime/52701"
+          },
+          {
+            "title": "AniList",
+            "url": "https://anilist.co/anime/153518"
+          },
+          {
+            "title": "AniDb ",
+            "url": "https://anidb.net/perl-bin/animedb.pl?show=anime&aid=17564"
+          },
+          {
+            "title": "Anime News Network",
+            "url": "https://www.animenewsnetwork.com/encyclopedia/anime.php?id=26195"
+          },
+          {
+            "title": "Kage Project",
+            "url": "http://fansubs.ru/base.php?id=7158"
+          },
+          {
+            "url": "https://natalie.mu/comic/anime/554",
+            "title": "natalie"
+          },
+          {
+            "url": "https://en.wikipedia.org/wiki/Delicious_in_Dungeon",
+            "title": "википедия (en)"
+          },
+          {
+            "url": "https://ja.wikipedia.org/wiki/%E3%83%80%E3%83%B3%E3%82%B8%E3%83%A7%E3%83%B3%E9%A3%AF",
+            "title": "википедия (ja)"
+          },
+          {
+            "url": "https://ru.wikipedia.org/wiki/Delicious_in_Dungeon",
+            "title": "википедия (ru)"
+          },
+          {
+            "url": "https://www.allcinema.net/cinema/389634",
+            "title": "allcinema"
+          },
+          {
+            "url": "https://cal.syoboi.jp/tid/6940/time",
+            "title": "syoboi"
+          },
+          {
+            "url": "https://seesaawiki.jp/w/radioi_34/d/%a5%c0%a5%f3%a5%b8%a5%e7%a5%f3%c8%d3",
+            "title": "seesaa"
+          },
+          {
+            "url": "https://anilist.co/anime/153518/Dungeon-Meshi",
+            "title": "anilist"
+          }
+        ],
+        "myAnimeListId": 52701,
+        "anilistId": 153518,
+        "myAnimeListScore": 8.58,
+        "worldArtScore": -1,
+        "worldArtTopPlace": null,
+        "numberOfEpisodes": 24,
+        "season": "Зима 2024",
+        "year": 2024,
+        "type": "tv",
+        "typeTitle": "ТВ сериал",
+        "titles": {
+          "ru": "Подземелье вкусностей",
+          "romaji": "Dungeon Meshi",
+          "ja": "ダンジョン飯",
+          "en": "Delicious in Dungeon"
+        },
+        "posterUrl": "https://smotret-anime.app/posters/30071.7727978854.jpg",
+        "posterUrlSmall": "https://smotret-anime.app/posters/30071.7727978854.200x600.0.jpg",
+        "titleLines": [
+          "Подземелье вкусностей",
+          "Dungeon Meshi"
+        ],
+        "allTitles": [
+          "Подземелье вкусностей",
+          "Dungeon Meshi",
+          "Подземелье вкусностей [ТВ-1]",
+          "ダンジョン飯",
+          "Delicious in Dungeon",
+          "Dungeon Food",
+          "Dungeon Dining",
+          "迷宫饭",
+          "מבוכים ומטעמים",
+          "Dunmeshi",
+          "Labužníci v kobce",
+          "طعام الدهليز اللذيذ",
+          "Підземелля смакоти",
+          "Dungeon Meal",
+          "Tragones y Mazmorras",
+          "Gloutons et Dragons",
+          "던전밥",
+          "สูตรลับตำรับดันเจียน",
+          "Mỹ vị hầm ngục"
+        ],
+        "title": "Подземелье вкусностей / Dungeon Meshi",
+        "url": "https://smotret-anime.co/catalog/dungeon-meshi-30071"
+      },
+      "duration": 599.099,
+      "width": 1920,
+      "height": 1080
+    }
+  ],
+  "php_sparse_translation": {
+    "id": 9999991,
+    "seriesId": 8762,
+    "episodeId": 12345,
+    "type": "subRu",
+    "qualityType": "bd",
+    "height": 1080,
+    "isActive": 1,
+    "authorsSummary": "Anfei & RichDub & Nall",
+    "authorsList": {
+      "0": "Anfei",
+      "2": "RichDub",
+      "3": "Nall"
+    },
+    "episode": [],
+    "series": []
+  },
+  "php_empty_titles_series": {
+    "id": 9999992,
+    "titles": [],
+    "type": "tv",
+    "isActive": 1,
+    "episodes": {
+      "0": {
+        "id": 1001,
+        "episodeInt": "1",
+        "episodeType": "tv",
+        "isActive": 1
+      },
+      "2": {
+        "id": 1003,
+        "episodeInt": "3",
+        "episodeType": "tv",
+        "isActive": 1
+      }
+    }
+  }
+}

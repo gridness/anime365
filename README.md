@@ -74,7 +74,7 @@ Environment overrides: `ANIME365_ACCESS_TOKEN`, `ANILIST_ACCESS_TOKEN`, `ANILIST
 | `anime365 lists --source merged --summary [--all]` | Inspect AniList, Anime365, `watch_next`, grouped sync diffs, full lists, or `--stats` |
 | `anime365 sync --dry-run \| --apply [--prune]` | 3-way merge bidirectional sync or one-way prune (dry-run by default) |
 | `anime365 update --a365 ID[,ID2] --status ...` | Atomically update/delete one or many anime across both platforms (`--notes-file -` supported) |
-| `anime365 subs get \| index \| quotes \| difficulty` | Public `.ass`/`.vtt` dialogue (`--all`, `--path-only`, standalone `--tid`), FTS5 quotes, Anki `i+1` |
+| `anime365 subs get \| audit \| index \| quotes \| difficulty` | Public `.ass`/`.vtt` dialogue (`--all`, `--path-only`, `--tid`), track audit/diff, FTS5 quotes, Anki `i+1` |
 | `anime365 plan watchable \| radar \| audit` | Backlog watchability, 3-stage ongoing radar with studio ETAs, missing-sequel audit |
 | `anime365 prefs [list \| get \| set \| delete]` | Global, per-show, and per-episode (`--ep 8-10` / `:ep:8-10`) studio, quality (`bd`), and min height |
 | `anime365 anki mine --tid ID --at MM:SS` | Push sentence-mining card (+ optional audio/frame) to `AnkiConnect` |
@@ -98,7 +98,9 @@ Environment overrides: `ANIME365_ACCESS_TOKEN`, `ANILIST_ACCESS_TOKEN`, `ANILIST
 
 ```bash
 just sync
-just check   # ruff + pytest
+just install-hooks
+just check   # ruff format + ruff lint + ty + pytest + wheel check
+just smoke   # read-only live API + local tool smoke checks
 just build
 ```
 

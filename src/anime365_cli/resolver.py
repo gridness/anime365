@@ -167,15 +167,16 @@ class IdResolver:
                 anilist_id
             ) or BUILTIN_SPLIT_OVERRIDES.get(anilist_id)
             if override:
+                override_sid = int(override["series_id"])
                 res = ResolvedIds(
                     anilist_id=anilist_id,
-                    series_id=int(override["series_id"]),
+                    series_id=override_sid,
                     mal_id=mal_id,
                     episode_offset=int(override.get("episode_offset") or 0),
                     max_episodes=override.get("max_episodes"),
                     source="override",
                 )
-                idx_row = await self.store.lookup_series_by_id(res.series_id)  # type: ignore[arg-type]
+                idx_row = await self.store.lookup_series_by_id(override_sid)
                 if idx_row:
                     res.mal_id = res.mal_id or idx_row.get("mal_id")
                     res.anidb_id = idx_row.get("anidb_id")

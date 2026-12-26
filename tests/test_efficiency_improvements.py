@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from typer.testing import CliRunner
@@ -206,7 +206,7 @@ async def test_lists_all_sync_prune_and_batch_update(tmp_path: Path) -> None:
 
     al = FakeAniList()
     a365 = FakeA365()
-    ctx = AppContext(settings=settings, store=store, a365=a365, anilist=al)  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, store=store, a365=cast(Any, a365), anilist=cast(Any, al))
     svc = Anime365Service(ctx)
 
     try:
@@ -391,7 +391,7 @@ async def test_coverage_subs_all_path_only_and_frames(
                 ],
             )
 
-    ctx = AppContext(settings=settings, store=store, a365=FakeA365())  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, store=store, a365=cast(Any, FakeA365()))
     svc = Anime365Service(ctx)
 
     try:

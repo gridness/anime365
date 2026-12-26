@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -18,6 +18,7 @@ from anime365_cli.anime365_client import (
     AnimeListEntry,
     AnimeListSeries,
     Episode,
+    PersonalListReadStatus,
     parse_main_episode_int,
 )
 from anime365_cli.db import Store
@@ -31,6 +32,8 @@ class FakeAniList:
         self.has_token = True
         self.saved_calls: list[dict[str, Any]] = []
         self.deleted_ids: list[int] = []
+        self.batch_calls: list[dict[str, Any]] = []
+        self.mal_to_al: dict[int, int] = {}
 
     async def get_user_lists(self, **_: Any) -> list[dict[str, Any]]:
         return list(self.entries.values())
@@ -145,12 +148,12 @@ def _make_al(
 
 
 def _make_a365(
-    series_id: int, status: str, episodes: int, score: int, title: str
+    series_id: int, status: PersonalListReadStatus, episodes: int, score: int, title: str
 ) -> AnimeListEntry:
     return AnimeListEntry(
         id=series_id + 100,
         seriesId=series_id,
-        status=status,  # type: ignore[arg-type]
+        status=status,
         episodes=episodes,
         score=score,
         updatedDateTime="2026-12-25T11:00:00Z",
@@ -276,8 +279,8 @@ async def test_sync_3way_merge_preserves_repeating_decimal_scores_and_splits(
                 _make_a365(26139, "completed", 2, 9, "AoT Final"),
             ]
         )
-        resolver = IdResolver(store, a365, al)  # type: ignore[arg-type]
-        engine = SyncEngine(store, a365, al, resolver)  # type: ignore[arg-type]
+        resolver = IdResolver(store, cast(Any, a365), cast(Any, al))
+        engine = SyncEngine(store, cast(Any, a365), cast(Any, al), resolver)
 
         # Dry run makes zero writes.
         preview = await engine.sync(dry_run=True)
@@ -316,7 +319,7 @@ async def test_resolver_builtin_split_override(tmp_path: Path) -> None:
     try:
         al = FakeAniList([])
         a365 = FakeAnime365([])
-        resolver = IdResolver(store, a365, al)  # type: ignore[arg-type]
+        resolver = IdResolver(store, cast(Any, a365), cast(Any, al))
 
         part2 = await resolver.resolve(anilist_id=162314)
         assert part2.series_id == 26139
@@ -345,9 +348,9 @@ async def test_resolve_many_series_batches_fribb_and_anilist_and_backfills(
         await store.replace_fribb_map([{"anilist_id": 202, "mal_id": 2002, "tvdb_id": 99}])
 
         al = FakeAniList([])
-        al.mal_to_al = {3003: 303, 4004: 404}  # type: ignore[attr-defined]
+        al.mal_to_al = {3003: 303, 4004: 404}
         a365 = FakeAnime365([])
-        resolver = IdResolver(store, a365, al)  # type: ignore[arg-type]
+        resolver = IdResolver(store, cast(Any, a365), cast(Any, al))
 
         res = await resolver.resolve_many_series([1, 2, 3, 4])
         assert res[1].anilist_id == 101
@@ -355,14 +358,14 @@ async def test_resolve_many_series_batches_fribb_and_anilist_and_backfills(
         assert res[3].anilist_id == 303 and res[3].source == "anilist:mal_batch"
         assert res[4].anilist_id == 404 and res[4].source == "anilist:mal_batch"
         # Only ONE batched AniList request for both 3003 and 4004!
-        assert len(al.batch_calls) == 1  # type: ignore[attr-defined]
-        assert sorted(al.batch_calls[0]["mal_ids"]) == [3003, 4004]  # type: ignore[attr-defined]
+        assert len(al.batch_calls) == 1
+        assert sorted(al.batch_calls[0]["mal_ids"]) == [3003, 4004]
 
         # Backfilled into series_index -> second call makes 0 AniList requests!
         row3 = await store.lookup_series_by_id(3)
         assert row3 is not None and row3["anilist_id"] == 303
         await resolver.resolve_many_series([1, 2, 3, 4])
-        assert len(al.batch_calls) == 1  # type: ignore[attr-defined]
+        assert len(al.batch_calls) == 1
     finally:
         await store.close()
 
@@ -399,8 +402,8 @@ async def test_sync_skips_duplicate_anilist_and_delete_clears_baseline(tmp_path:
                 _make_a365(60, "watching", 1, 0, "ToDelete"),
             ]
         )
-        resolver = IdResolver(store, a365, al)  # type: ignore[arg-type]
-        engine = SyncEngine(store, a365, al, resolver)  # type: ignore[arg-type]
+        resolver = IdResolver(store, cast(Any, a365), cast(Any, al))
+        engine = SyncEngine(store, cast(Any, a365), cast(Any, al), resolver)
 
         res = await engine.sync(dry_run=True)
         assert res["summary"]["split_entries_skipped"] == 2
@@ -485,13 +488,13 @@ async def test_watchability_studio_pref_merge_sampling_and_merged_list_in_sync(
     try:
         fake_a365 = FakeWatchA365()
         fake_al = FakeAniList([])
-        resolver = IdResolver(store, fake_a365, fake_al)  # type: ignore[arg-type]
-        subs = SubtitleEngine(settings, store, fake_a365)  # type: ignore[arg-type]
+        resolver = IdResolver(store, cast(Any, fake_a365), cast(Any, fake_al))
+        subs = SubtitleEngine(settings, store, cast(Any, fake_a365))
         watch = WatchabilityEngine(
             settings,
             store,
-            fake_a365,  # type: ignore[arg-type]
-            fake_al,  # type: ignore[arg-type]
+            cast(Any, fake_a365),
+            cast(Any, fake_al),
             resolver,
             subs,
         )
@@ -532,8 +535,8 @@ async def test_watchability_studio_pref_merge_sampling_and_merged_list_in_sync(
         ctx = AppContext(
             settings=settings,
             store=store,
-            a365=a365_2,  # type: ignore[arg-type]
-            anilist=al2,  # type: ignore[arg-type]
+            a365=cast(Any, a365_2),
+            anilist=cast(Any, al2),
         )
         svc = Anime365Service(ctx)
         merged = await svc.get_my_lists(source="merged")
@@ -674,13 +677,13 @@ async def test_resolve_stream_or_play_attaches_subs_on_cold_cache_and_dual_subs(
     try:
         fake_a365 = FakePlaybackA365()
         fake_al = FakeAniList([])
-        resolver = IdResolver(store, fake_a365, fake_al)  # type: ignore[arg-type]
-        subs = SubtitleEngine(settings, store, fake_a365)  # type: ignore[arg-type]
+        resolver = IdResolver(store, cast(Any, fake_a365), cast(Any, fake_al))
+        subs = SubtitleEngine(settings, store, cast(Any, fake_a365))
         watch = WatchabilityEngine(
             settings,
             store,
-            fake_a365,  # type: ignore[arg-type]
-            fake_al,  # type: ignore[arg-type]
+            cast(Any, fake_a365),
+            cast(Any, fake_al),
             resolver,
             subs,
         )
@@ -873,7 +876,7 @@ async def test_merged_diff_filters_compact_sync_releases_watch_urls_and_audio_cl
             _make_a365(50, "watching", 7, 0, "SplitShow"),
         ]
     )
-    ctx = AppContext(settings=settings, store=store, a365=a365, anilist=al)  # type: ignore[arg-type]
+    ctx = AppContext(settings=settings, store=store, a365=cast(Any, a365), anilist=cast(Any, al))
     svc = Anime365Service(ctx)
 
     try:
