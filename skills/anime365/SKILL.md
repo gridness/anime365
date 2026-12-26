@@ -3,7 +3,7 @@ name: anime365
 description: Query and control Anime365 (Smotret-Anime) and AniList via the `anime365` CLI: search anime, get Russian/English/Japanese dub/fansub/BD watch links, launch IINA/mpv, inspect or 2-way sync/prune AniList and Anime365 watchlists, fetch public subtitles, give spoiler-free episode recaps from dialogue, audit subtitle coverage/quality across fansub groups, run offline FTS5 quote search, capture timestamped video contact sheets/stills or audio clips without leaking stream URLs, triage backlogs/ongoing releases, audit missing sequels, or mine Anki cards.
 compatibility: macOS/Linux with the `anime365` CLI installed (`uv tool install`).
 metadata:
-  version: "0.2.4" # x-release-please-version
+  version: "0.2.5" # x-release-please-version
 ---
 
 # anime365 CLI

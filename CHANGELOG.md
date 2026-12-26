@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.5](https://github.com/gridness/anime365/compare/v0.2.4...v0.2.5) (2026-12-26)
+
+
+### Features
+
+* **subs,ci:** add subs audit, ty/contract/live-smoke gates, and agent steering ([03bd5ed](https://github.com/gridness/anime365/commit/03bd5ed7ef27c42ddafe4ff35286982904accf11))
+
 ## [0.2.4](https://github.com/gridness/anime365/compare/v0.2.3...v0.2.4) (2026-12-26)
 
 
