@@ -448,16 +448,6 @@ class SyncEngine:
         a365_prog = int(a365_entry.episodes)
         a365_score = int(a365_entry.score)
 
-        already_equal = (
-            _status_equivalent(al_status, a365_status)
-            and al_prog == a365_prog
-            and al_score_to_a365(al_score_raw) == a365_score
-        )
-        if already_equal:
-            if not dry_run and base is None:
-                await self._save_baseline(anilist_id, series_id, al_entry, a365_entry)
-            return {"kind": "noop", "anilist_id": anilist_id, "series_id": series_id}
-
         al_changed = True
         a365_changed = True
         if base is not None:
@@ -471,6 +461,16 @@ class SyncEngine:
                 or int(base.get("base_a365_episodes") or 0) != a365_prog
                 or int(base.get("base_a365_score") or 0) != a365_score
             )
+
+        already_equal = (
+            _status_equivalent(al_status, a365_status)
+            and al_prog == a365_prog
+            and al_score_to_a365(al_score_raw) == a365_score
+        )
+        if already_equal:
+            if not dry_run and (base is None or al_changed or a365_changed):
+                await self._save_baseline(anilist_id, series_id, al_entry, a365_entry)
+            return {"kind": "noop", "anilist_id": anilist_id, "series_id": series_id}
 
         # Single-sided change -> clean fast-forward.
         if al_changed and not a365_changed:
@@ -513,22 +513,43 @@ class SyncEngine:
             return detail
 
         # Default policy: `higher_progress` (monotonic progress protection).
+        if (al_status == "REPEATING" and a365_status == "completed") or (
+            al_status == "COMPLETED" and a365_status == "rewatching"
+        ):
+            detail = {
+                "kind": "conflict",
+                "anilist_id": anilist_id,
+                "series_id": series_id,
+                "title": title,
+                "anilist": {"status": al_status, "progress": al_prog, "score_raw": al_score_raw},
+                "anime365": {"status": a365_status, "episodes": a365_prog, "score": a365_score},
+                "reason": (
+                    "Rewatch vs completed divergence cannot be safely merged by higher_progress; "
+                    "resolve with --policy anilist_wins|anime365_wins or `anime365 update`."
+                ),
+            }
+            if not dry_run:
+                await self.store.record_sync_audit(
+                    run_id,
+                    "conflict_rewatch_completed",
+                    detail,
+                    anilist_id=anilist_id,
+                    series_id=series_id,
+                )
+            return detail
+
         merged_prog = max(al_prog, a365_prog)
         if al_status == "COMPLETED" or a365_status == "completed":
-            merged_al_status = "REPEATING" if al_status == "REPEATING" else "COMPLETED"
-            merged_a365_status: PersonalListStatus = "completed"
+            merged_al_status = "COMPLETED"
         elif al_prog >= a365_prog:
             merged_al_status = al_status
-            merged_a365_status = AL_TO_A365_STATUS.get(al_status, "watching")
         else:
             merged_al_status = (
                 "REPEATING"
                 if al_status == "REPEATING"
                 else A365_TO_AL_STATUS.get(a365_status, "CURRENT")
             )
-            merged_a365_status = (
-                "watching" if a365_status == "rewatching" else a365_status  # type: ignore[assignment]
-            )
+        merged_a365_status: PersonalListStatus = AL_TO_A365_STATUS.get(merged_al_status, "watching")
 
         if al_score_raw > 0:
             merged_al_score = al_score_raw
@@ -551,6 +572,13 @@ class SyncEngine:
             or merged_a365_score != a365_score
         )
 
+        merged_payload: dict[str, Any] = {
+            "al_status": merged_al_status,
+            "a365_status": merged_a365_status,
+            "progress": merged_prog,
+            "al_score_raw": merged_al_score,
+            "a365_score": merged_a365_score,
+        }
         action = {
             "kind": "merge_both",
             "anilist_id": anilist_id,
@@ -558,17 +586,13 @@ class SyncEngine:
             "title": title,
             "update_anilist": need_al,
             "update_a365": need_a365,
-            "merged": {
-                "al_status": merged_al_status,
-                "a365_status": merged_a365_status,
-                "progress": merged_prog,
-                "al_score_raw": merged_al_score,
-                "a365_score": merged_a365_score,
-            },
+            "merged": merged_payload,
         }
         if not dry_run:
             new_al = al_entry
             new_a365 = a365_entry
+            a365_target_status = merged_a365_status
+            a365_target_prog = merged_prog
             if need_al:
                 new_al = await self.anilist.save_list_entry(
                     anilist_id,
@@ -576,11 +600,26 @@ class SyncEngine:
                     progress=merged_prog,
                     score_raw=merged_al_score,
                 )
+                norm_al_status = str(new_al.get("status") or merged_al_status)
+                norm_al_prog = (
+                    int(new_al["progress"]) if new_al.get("progress") is not None else merged_prog
+                )
+                a365_target_status = AL_TO_A365_STATUS.get(norm_al_status, merged_a365_status)
+                a365_target_prog = norm_al_prog
+                need_a365 = (
+                    not _status_equivalent(norm_al_status, a365_status)
+                    or a365_target_prog != a365_prog
+                    or merged_a365_score != a365_score
+                )
+                action["update_a365"] = need_a365
+                merged_payload["al_status"] = norm_al_status
+                merged_payload["a365_status"] = a365_target_status
+                merged_payload["progress"] = a365_target_prog
             if need_a365:
                 new_a365 = await self.a365.upsert_my_anime_list_entry(
                     series_id,
-                    status=merged_a365_status,
-                    episodes=merged_prog,
+                    status=a365_target_status,
+                    episodes=a365_target_prog,
                     score=merged_a365_score,
                 )
             await self._save_baseline(anilist_id, series_id, new_al, new_a365)
@@ -671,7 +710,7 @@ class SyncEngine:
         await self.store.upsert_sync_baseline(
             anilist_id=anilist_id,
             series_id=series_id,
-            base_al_status=str(al_entry.get("status") or ""),
+            base_al_status=str(al_entry.get("status") or "PLANNING"),
             base_al_progress=int(al_entry.get("progress") or 0),
             base_al_score_raw=int(round(float(al_entry.get("score") or 0))),
             base_al_updated_at=int(al_entry.get("updatedAt") or 0),

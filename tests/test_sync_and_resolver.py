@@ -1048,3 +1048,196 @@ async def test_merged_diff_filters_compact_sync_releases_watch_urls_and_audio_cl
         assert any("360.mp4" in arg for arg in ffmpeg_cmds[-1])
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_refreshes_stale_baseline_when_already_equal_and_avoids_redundant_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Store(tmp_path / "stale_base.db")
+    await store.open()
+    try:
+        await store.upsert_series_batch(
+            [
+                {"series_id": 10, "anilist_id": 100, "mal_id": 1000, "title_romaji": "Show A"},
+                {"series_id": 20, "anilist_id": 200, "mal_id": 2000, "title_romaji": "Show B"},
+            ]
+        )
+        # Seed baselines at ep 4 (Show A) and decimal score 80 (Show B).
+        await store.upsert_sync_baseline(
+            anilist_id=100,
+            series_id=10,
+            base_al_status="CURRENT",
+            base_al_progress=4,
+            base_al_score_raw=0,
+            base_al_updated_at=100,
+            base_a365_status="watching",
+            base_a365_episodes=4,
+            base_a365_score=0,
+            base_a365_updated_at="2026-12-25T10:00:00Z",
+        )
+        await store.upsert_sync_baseline(
+            anilist_id=200,
+            series_id=20,
+            base_al_status="CURRENT",
+            base_al_progress=6,
+            base_al_score_raw=80,
+            base_al_updated_at=100,
+            base_a365_status="watching",
+            base_a365_episodes=6,
+            base_a365_score=8,
+            base_a365_updated_at="2026-12-25T10:00:00Z",
+        )
+
+        # Externally updated outside CLI:
+        # - Show A advanced on BOTH platforms to ep 5.
+        # - Show B decimal score changed on AniList 80 -> 85 (still rounds to 8 on Anime365).
+        al = FakeAniList(
+            [
+                _make_al(100, 1000, "CURRENT", 5, 0, "Show A"),
+                _make_al(200, 2000, "CURRENT", 6, 85, "Show B"),
+            ]
+        )
+        a365 = FakeAnime365(
+            [
+                _make_a365(10, "watching", 5, 0, "Show A"),
+                _make_a365(20, "watching", 6, 8, "Show B"),
+            ]
+        )
+        resolver = IdResolver(store, cast(Any, a365), cast(Any, al))
+        engine = SyncEngine(store, cast(Any, a365), cast(Any, al), resolver)
+
+        baseline_writes: list[tuple[int, int]] = []
+        orig_upsert = store.upsert_sync_baseline
+
+        async def _counting_upsert(**kwargs: Any) -> None:
+            baseline_writes.append((int(kwargs["anilist_id"]), int(kwargs["series_id"])))
+            await orig_upsert(**kwargs)
+
+        monkeypatch.setattr(store, "upsert_sync_baseline", _counting_upsert)
+
+        # Dry run must NOT touch sync_baseline.
+        preview = await engine.sync(dry_run=True)
+        assert preview["summary"]["unchanged"] == 2
+        assert preview["summary"]["applied_or_planned"] == 0
+        assert baseline_writes == []
+
+        # Live sync refreshes both stale baselines without writing to either API.
+        first = await engine.sync(dry_run=False)
+        assert first["summary"]["unchanged"] == 2
+        assert first["summary"]["applied_or_planned"] == 0
+        assert not al.saved_calls and not a365.upsert_calls
+        assert sorted(baseline_writes) == [(100, 10), (200, 20)]
+
+        baselines = await store.get_all_sync_baselines()
+        assert baselines[(100, 10)]["base_al_progress"] == 5
+        assert baselines[(100, 10)]["base_a365_episodes"] == 5
+        assert baselines[(200, 20)]["base_al_score_raw"] == 85
+
+        # Second noop sync performs zero SQLite baseline writes.
+        baseline_writes.clear()
+        second = await engine.sync(dry_run=False)
+        assert second["summary"]["unchanged"] == 2
+        assert baseline_writes == []
+
+        # Subsequent A365-only status change at the same ep fast-forwards to AniList
+        # (instead of being misclassified as a 2-sided conflict where AniList overwrites A365).
+        a365.entries[10] = _make_a365(10, "on_hold", 5, 0, "Show A")
+        a365.entries[20] = _make_a365(20, "on_hold", 6, 8, "Show B")
+        third = await engine.sync(dry_run=False)
+        assert third["summary"]["applied_or_planned"] == 2
+        assert third["summary"]["actions_by_kind"] == {"update_anilist": 2}
+        assert al.entries[100]["status"] == "PAUSED"
+        assert al.entries[200]["status"] == "PAUSED"
+        assert al.entries[200]["score"] == 85
+        assert not a365.upsert_calls
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_higher_progress_repeating_conflicts_and_converges(tmp_path: Path) -> None:
+    store = Store(tmp_path / "repeat_conv.db")
+    await store.open()
+    try:
+        await store.upsert_series_batch(
+            [
+                {"series_id": 10, "anilist_id": 100, "mal_id": 1000, "title_romaji": "Rewatch AL"},
+                {
+                    "series_id": 15,
+                    "anilist_id": 150,
+                    "mal_id": 1500,
+                    "title_romaji": "Rewatch A365",
+                },
+                {
+                    "series_id": 20,
+                    "anilist_id": 200,
+                    "mal_id": 2000,
+                    "title_romaji": "Rewatch Pause",
+                },
+                {
+                    "series_id": 30,
+                    "anilist_id": 300,
+                    "mal_id": 3000,
+                    "title_romaji": "AutoComplete",
+                },
+            ]
+        )
+
+        class AutoCompleteAniList(FakeAniList):
+            async def save_list_entry(self, media_id: int, **kwargs: Any) -> dict[str, Any]:
+                saved = await super().save_list_entry(media_id, **kwargs)
+                if media_id == 300 and saved.get("progress") == 12:
+                    saved["status"] = "COMPLETED"
+                return saved
+
+        al = AutoCompleteAniList(
+            [
+                _make_al(100, 1000, "REPEATING", 3, 90, "Rewatch AL"),
+                _make_al(150, 1500, "COMPLETED", 12, 90, "Rewatch A365"),
+                _make_al(200, 2000, "REPEATING", 2, 80, "Rewatch Pause"),
+                _make_al(300, 3000, "CURRENT", 10, 80, "AutoComplete"),
+            ]
+        )
+        a365 = FakeAnime365(
+            [
+                _make_a365(10, "completed", 12, 9, "Rewatch AL"),
+                _make_a365(15, "rewatching", 3, 9, "Rewatch A365"),
+                _make_a365(20, "on_hold", 5, 8, "Rewatch Pause"),
+                _make_a365(30, "watching", 12, 0, "AutoComplete"),
+            ]
+        )
+        resolver = IdResolver(store, cast(Any, a365), cast(Any, al))
+        engine = SyncEngine(store, cast(Any, a365), cast(Any, al), resolver)
+
+        first = await engine.sync(dry_run=False, conflict_policy="higher_progress")
+        assert first["summary"]["conflicts"] == 2
+        assert {c["anilist_id"] for c in first["conflicts"]} == {100, 150}
+        # Neither rewatch-vs-completed entry was clobbered on either platform.
+        assert al.entries[100]["status"] == "REPEATING" and al.entries[100]["progress"] == 3
+        assert a365.entries[10].status == "completed" and a365.entries[10].episodes == 12
+        assert al.entries[150]["status"] == "COMPLETED" and al.entries[150]["progress"] == 12
+        assert a365.entries[15].status == "rewatching" and a365.entries[15].episodes == 3
+
+        # Non-completed A365 divergence merges REPEATING <-> watching cleanly.
+        assert first["summary"]["applied_or_planned"] == 2
+        assert al.entries[200]["status"] == "REPEATING"
+        assert al.entries[200]["progress"] == 5
+        assert a365.entries[20].status == "watching"
+
+        # AniList server-side auto-completion (CURRENT -> COMPLETED at ep 12) propagates to A365
+        # in the same run instead of bouncing on the next tick.
+        assert al.entries[300]["status"] == "COMPLETED"
+        assert a365.entries[30].status == "completed"
+        assert a365.entries[30].episodes == 12
+
+        # Next daemon tick must be a pure noop for merged entries (no infinite write loop).
+        al.saved_calls.clear()
+        a365.upsert_calls.clear()
+        second = await engine.sync(dry_run=False, conflict_policy="higher_progress")
+        assert second["summary"]["applied_or_planned"] == 0
+        assert second["summary"]["unchanged"] == 2
+        assert second["summary"]["conflicts"] == 2
+        assert not al.saved_calls and not a365.upsert_calls
+    finally:
+        await store.close()
