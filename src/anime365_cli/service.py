@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections import Counter
 from typing import Any, Literal
 
@@ -21,6 +20,7 @@ from anime365_cli.anilist_client import AniListError
 from anime365_cli.anime365_client import parse_main_episode_int
 from anime365_cli.cli_output import format_quotes_compact
 from anime365_cli.config import inspect_jwt_expiry
+from anime365_cli.db import normalize_studio_scope, parse_studio_scope
 from anime365_cli.runtime import AppContext
 from anime365_cli.subtitles import format_ms
 from anime365_cli.sync_engine import (
@@ -37,8 +37,6 @@ EXIT_USAGE = 2
 EXIT_NOT_FOUND = 3
 EXIT_AUTH = 4
 EXIT_RATE_LIMIT = 5
-
-_STUDIO_SCOPE_RE = re.compile(r"^(?:global|(?:al|a365):\d+)$")
 
 
 class ServiceError(Exception):
@@ -517,6 +515,11 @@ class Anime365Service:
         result["studio_preference"] = await self.app.store.resolve_studio_pref(
             anilist_id=resolved.anilist_id, series_id=resolved.series_id
         )
+        ep_prefs = await self.app.store.list_episode_studio_prefs(
+            anilist_id=resolved.anilist_id, series_id=resolved.series_id
+        )
+        if ep_prefs:
+            result["episode_preferences"] = ep_prefs
         return result
 
     async def get_episode_releases(
@@ -929,6 +932,7 @@ class Anime365Service:
         *,
         action: Literal["list", "get", "set", "delete"] = "list",
         scope: str = "global",
+        episodes: str | None = None,
         translation_type: str | None = None,
         author_pattern: str | None = None,
         quality_type: Literal["bd", "tv", "dvd"] | None = None,
@@ -937,18 +941,33 @@ class Anime365Service:
         await self.app.ensure_ready()
         if action == "list":
             return {"preferences": await self.app.store.list_studio_prefs()}
-        if not _STUDIO_SCOPE_RE.match(scope):
-            raise ValidationError(
-                f"Invalid scope '{scope}'. Expected 'global', 'al:<anilist_id>', "
-                "or 'a365:<series_id>'."
-            )
+        try:
+            canonical_scope = normalize_studio_scope(scope, episodes=episodes)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
         if action == "get":
-            return {"scope": scope, "preference": await self.app.store.get_studio_pref(scope)}
+            pref = await self.app.store.get_studio_pref(canonical_scope)
+            out: dict[str, Any] = {"scope": canonical_scope, "preference": pref}
+            if pref is None:
+                kind, target_id, intervals = parse_studio_scope(canonical_scope)
+                if (
+                    intervals is not None
+                    and len(intervals) == 1
+                    and intervals[0][0] == intervals[0][1]
+                ):
+                    resolved = await self.app.store.resolve_studio_pref(
+                        anilist_id=target_id if kind == "al" else None,
+                        series_id=target_id if kind == "a365" else None,
+                        episode_number=intervals[0][0],
+                    )
+                    if resolved is not None:
+                        out["resolved"] = resolved
+            return out
         if action == "delete":
-            deleted = await self.app.store.delete_studio_pref(scope)
-            return {"scope": scope, "deleted": deleted}
+            deleted = await self.app.store.delete_studio_pref(canonical_scope)
+            return {"scope": canonical_scope, "deleted": deleted}
         saved = await self.app.store.set_studio_pref(
-            scope,
+            canonical_scope,
             translation_type=translation_type,
             author_pattern=author_pattern,
             quality_type=quality_type,

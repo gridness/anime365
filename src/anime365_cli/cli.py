@@ -1377,14 +1377,28 @@ def cmd_prefs_list(text: TextOpt = False, pretty: PrettyOpt = False) -> None:
 @prefs_app.command("get")
 def cmd_prefs_get(
     scope: Annotated[
-        str, typer.Argument(help="Preference scope: global, al:<id>, or a365:<id>.")
+        str,
+        typer.Argument(
+            help=(
+                "Preference scope: global, al:<id>, a365:<id>, "
+                "or :ep:<spec> (e.g. a365:8814:ep:8-10)."
+            )
+        ),
     ] = "global",
+    episodes: Annotated[
+        str | None,
+        typer.Option(
+            "--episodes",
+            "--ep",
+            help="Episode or range spec (e.g. '7', '8-10', '7,11-12') for per-episode preference.",
+        ),
+    ] = None,
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
-    """Get studio/quality preference for one scope."""
+    """Get studio/quality preference for one scope (or episode override)."""
     _run_service(
-        lambda svc: svc.manage_studio_preferences(action="get", scope=scope),
+        lambda svc: svc.manage_studio_preferences(action="get", scope=scope, episodes=episodes),
         text=text,
         pretty=pretty,
     )
@@ -1393,8 +1407,22 @@ def cmd_prefs_get(
 @prefs_app.command("set")
 def cmd_prefs_set(
     scope: Annotated[
-        str, typer.Argument(help="Preference scope: global, al:<id>, or a365:<id>.")
+        str,
+        typer.Argument(
+            help=(
+                "Preference scope: global, al:<id>, a365:<id>, "
+                "or :ep:<spec> (e.g. a365:8814:ep:8-10)."
+            )
+        ),
     ] = "global",
+    episodes: Annotated[
+        str | None,
+        typer.Option(
+            "--episodes",
+            "--ep",
+            help="Episode or range spec (e.g. '7', '8-10', '7,11-12') for per-episode override.",
+        ),
+    ] = None,
     tr_type: Annotated[
         str | None, typer.Option("--type", help="Preferred translation type.")
     ] = None,
@@ -1410,11 +1438,12 @@ def cmd_prefs_set(
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
-    """Save preferred studio, quality, or resolution for a scope."""
+    """Save preferred studio, quality, or resolution for a scope (or episode range)."""
     _run_service(
         lambda svc: svc.manage_studio_preferences(
             action="set",
             scope=scope,
+            episodes=episodes,
             translation_type=tr_type,
             author_pattern=author,
             quality_type=quality,
@@ -1428,14 +1457,28 @@ def cmd_prefs_set(
 @prefs_app.command("delete")
 def cmd_prefs_delete(
     scope: Annotated[
-        str, typer.Argument(help="Preference scope: global, al:<id>, or a365:<id>.")
+        str,
+        typer.Argument(
+            help=(
+                "Preference scope: global, al:<id>, a365:<id>, "
+                "or :ep:<spec> (e.g. a365:8814:ep:8-10)."
+            )
+        ),
     ] = "global",
+    episodes: Annotated[
+        str | None,
+        typer.Option(
+            "--episodes",
+            "--ep",
+            help="Episode or range spec (e.g. '7', '8-10', '7,11-12') for per-episode override.",
+        ),
+    ] = None,
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
-    """Delete studio/quality preference for one scope."""
+    """Delete studio/quality preference for one scope (or episode override)."""
     _run_service(
-        lambda svc: svc.manage_studio_preferences(action="delete", scope=scope),
+        lambda svc: svc.manage_studio_preferences(action="delete", scope=scope, episodes=episodes),
         text=text,
         pretty=pretty,
     )

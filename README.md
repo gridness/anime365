@@ -76,7 +76,7 @@ Environment overrides: `ANIME365_ACCESS_TOKEN`, `ANILIST_ACCESS_TOKEN`, `ANILIST
 | `anime365 update --a365 ID[,ID2] --status ...` | Atomically update/delete one or many anime across both platforms (`--notes-file -` supported) |
 | `anime365 subs get \| index \| quotes \| difficulty` | Public `.ass`/`.vtt` dialogue (`--all`, `--path-only`, standalone `--tid`), FTS5 quotes, Anki `i+1` |
 | `anime365 plan watchable \| radar \| audit` | Backlog watchability, 3-stage ongoing radar with studio ETAs, missing-sequel audit |
-| `anime365 prefs [list \| get \| set \| delete]` | Global and per-show preferred dub/fansub studio, quality (`bd`), and min height |
+| `anime365 prefs [list \| get \| set \| delete]` | Global, per-show, and per-episode (`--ep 8-10` / `:ep:8-10`) studio, quality (`bd`), and min height |
 | `anime365 anki mine --tid ID --at MM:SS` | Push sentence-mining card (+ optional audio/frame) to `AnkiConnect` |
 | `anime365 index refresh` | Incrementally mirror Anime365 catalog IDs (`afterId`) + `Fribb/anime-lists` |
 | `anime365 skill status \| install \| uninstall \| print` | Manage the bundled `SKILL.md` across agent homes |

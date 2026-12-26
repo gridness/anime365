@@ -27,7 +27,7 @@ from rapidfuzz import fuzz
 from anime365_cli.anilist_client import AniListClient
 from anime365_cli.anime365_client import Anime365Client, Series, Translation, parse_main_episode_int
 from anime365_cli.config import Settings
-from anime365_cli.db import Store
+from anime365_cli.db import Store, select_studio_pref
 from anime365_cli.resolver import IdResolver
 from anime365_cli.subtitles import SubtitleEngine, format_ms, parse_timestamp_to_ms
 
@@ -87,6 +87,81 @@ def _author_matches(tr: Translation, pattern: str | None) -> bool:
     if pat in hay:
         return True
     return any(fuzz.partial_ratio(pat, p.lower()) >= 82 for p in hay_parts if p)
+
+
+def _select_ranked_translations(
+    translations: list[Translation],
+    *,
+    use_type: str | None,
+    use_author: str | None,
+    use_qual: str | None,
+    use_height: int | None = None,
+    allow_fallback: bool = True,
+    explicit_type: bool = False,
+) -> tuple[list[Translation], list[str]]:
+    """Filter and rank active translations with progressive fallback that preserves type.
+
+    When `allow_fallback` is True and exact `(type, author, quality)` has no matches,
+    constraints are relaxed progressively instead of nuking all filters at once:
+      1. Drop `quality` (keep `type` + `author`).
+      2. Drop `author` (keep `type` + `quality`).
+      3. Drop `author` and `quality` (keep `type`).
+      4. Drop `type` ONLY if `type` was inherited from a preference (`not explicit_type`).
+    """
+    active = [t for t in translations if t.is_active != 0]
+    if not active:
+        return [], []
+
+    def _match(t_type: str | None, t_author: str | None, t_qual: str | None) -> list[Translation]:
+        return [
+            t
+            for t in active
+            if (not t_type or t.type == t_type)
+            and (not t_qual or t.quality_type == t_qual)
+            and _author_matches(t, t_author)
+        ]
+
+    dropped: list[str] = []
+    filtered = _match(use_type, use_author, use_qual)
+
+    if not filtered and allow_fallback:
+        steps: list[tuple[str | None, str | None, str | None, list[str]]] = []
+        if use_qual:
+            steps.append((use_type, use_author, None, ["quality"]))
+        if use_author:
+            steps.append((use_type, None, use_qual, ["author"]))
+        if use_author and use_qual:
+            steps.append((use_type, None, None, ["author", "quality"]))
+        if use_type and not explicit_type:
+            all_dropped = [
+                name
+                for name, val in (
+                    ("type", use_type),
+                    ("author", use_author),
+                    ("quality", use_qual),
+                )
+                if val
+            ]
+            steps.append((None, None, None, all_dropped))
+
+        for step_type, step_author, step_qual, step_dropped in steps:
+            cand = _match(step_type, step_author, step_qual)
+            if cand:
+                filtered = cand
+                dropped = step_dropped
+                break
+
+    filtered.sort(
+        key=lambda t: (
+            1 if (use_qual and t.quality_type == use_qual) else 0,
+            1 if t.quality_type == "bd" else 0,
+            1 if (use_height and int(t.height or 0) >= use_height) else 0,
+            int(t.height or 0),
+            int(t.priority or 0),
+        ),
+        reverse=True,
+    )
+    return filtered, dropped
 
 
 def _parse_iso_ts(raw: str | None) -> int | None:
@@ -632,6 +707,14 @@ class WatchabilityEngine:
             series_pref = await self.store.resolve_studio_pref(
                 anilist_id=aid, series_id=res.series_id
             )
+            ep_prefs = await self.store.list_episode_studio_prefs(
+                anilist_id=aid, series_id=res.series_id
+            )
+            pref_pool = [
+                *ep_prefs,
+                *([series_pref] if series_pref else []),
+                *([global_pref] if global_pref else []),
+            ]
             use_type, use_author, use_qual, use_height = _merge_studio_pref(
                 series_pref or global_pref,
                 translation_type=translation_type,
@@ -648,26 +731,48 @@ class WatchabilityEngine:
             matched_studios: set[str] = set()
 
             for ep_str, trs in per_ep.items():
+                ep_num = int(ep_str)
+                if ep_prefs:
+                    ep_pref = select_studio_pref(
+                        pref_pool,
+                        anilist_id=aid,
+                        series_id=res.series_id,
+                        episode_number=ep_num,
+                    )
+                    ep_type, ep_author, ep_qual, ep_height = _merge_studio_pref(
+                        ep_pref,
+                        translation_type=translation_type,
+                        author_pattern=author_pattern,
+                        quality_type=quality_type,
+                        min_height=min_height,
+                    )
+                else:
+                    ep_type, ep_author, ep_qual, ep_height = (
+                        use_type,
+                        use_author,
+                        use_qual,
+                        use_height,
+                    )
                 ep_hit = False
                 for tr in trs:
-                    if use_type and tr["type"] != use_type:
+                    if ep_type and tr["type"] != ep_type:
                         continue
-                    if use_qual and tr["quality_type"] != use_qual:
+                    if ep_qual and tr["quality_type"] != ep_qual:
                         continue
-                    if use_height and int(tr["height"] or 0) < use_height:
+                    if ep_height and int(tr["height"] or 0) < ep_height:
                         continue
-                    if use_author:
+                    if ep_author:
                         hay = f"{tr['authors']} {' '.join(tr.get('authors_list') or [])}".lower()
                         if (
-                            use_author.lower() not in hay
-                            and fuzz.partial_ratio(use_author.lower(), hay) < 82
+                            ep_author.lower() not in hay
+                            and fuzz.partial_ratio(ep_author.lower(), hay) < 82
                         ):
                             continue
                     ep_hit = True
                     if tr["authors"]:
                         matched_studios.add(tr["authors"])
                 if ep_hit:
-                    matching_eps.append(int(ep_str))
+                    matching_eps.append(ep_num)
 
             expected_eps = media.get("episodes") or matrix.get("total_main_episodes") or 0
             is_sampled = bool(matrix.get("sampled"))
@@ -801,6 +906,10 @@ class WatchabilityEngine:
 
             if res and res.series_id and res.series_id in current_matrices:
                 pref = await self.store.resolve_studio_pref(anilist_id=aid, series_id=res.series_id)
+                ep_prefs = await self.store.list_episode_studio_prefs(
+                    anilist_id=aid, series_id=res.series_id
+                )
+                pref_pool = [*ep_prefs, *([pref] if pref else [])]
                 matrix = current_matrices[res.series_id]
                 per_ep = matrix.get("per_episode") or {}
 
@@ -811,23 +920,33 @@ class WatchabilityEngine:
 
                 for ep_str, trs in per_ep.items():
                     ep_num = int(ep_str)
+                    ep_pref = (
+                        select_studio_pref(
+                            pref_pool,
+                            anilist_id=aid,
+                            series_id=res.series_id,
+                            episode_number=ep_num,
+                        )
+                        if ep_prefs
+                        else pref
+                    )
                     if any(t["type"] in {"raw", "subEn", "subJa"} for t in trs):
                         raw_or_en_max = max(raw_or_en_max, ep_num)
                     for t in trs:
                         matches_pref = True
-                        if pref:
+                        if ep_pref:
                             if (
-                                pref.get("translation_type")
-                                and t["type"] != pref["translation_type"]
+                                ep_pref.get("translation_type")
+                                and t["type"] != ep_pref["translation_type"]
                             ):
                                 matches_pref = False
                             if (
-                                pref.get("quality_type")
-                                and t["quality_type"] != pref["quality_type"]
+                                ep_pref.get("quality_type")
+                                and t["quality_type"] != ep_pref["quality_type"]
                             ):
                                 matches_pref = False
-                            if pref.get("author_pattern"):
-                                pat = pref["author_pattern"].lower()
+                            if ep_pref.get("author_pattern"):
+                                pat = ep_pref["author_pattern"].lower()
                                 authors_str = " ".join(t.get("authors_list") or [])
                                 hay = f"{t['authors']} {authors_str}".lower()
                                 if pat not in hay and fuzz.partial_ratio(pat, hay) < 82:
@@ -1063,9 +1182,10 @@ class WatchabilityEngine:
         translation_type: str | None = None,
         author_pattern: str | None = None,
         quality_type: str | None = None,
+        min_height: int | None = None,
         use_studio_pref: bool = True,
-    ) -> tuple[Any, list[Translation], list[Translation]]:
-        """Resolve episode and return ranked matching translations (best first)."""
+    ) -> tuple[Any, list[Translation], list[Translation], dict[str, Any]]:
+        """Resolve episode and return ranked matching translations (best first) + selection meta."""
         series = await self.a365.get_series_by_id(series_id)
         ep = next(
             (e for e in (series.episodes or []) if parse_main_episode_int(e) == episode_number),
@@ -1080,41 +1200,59 @@ class WatchabilityEngine:
             chosen = next((t for t in translations if int(t.id) == translation_id), None)
             if chosen is None:
                 chosen = await self.a365.get_translation_by_id(translation_id)
-            return ep, translations, [chosen]
+            return ep, translations, [chosen], {"min_height": min_height}
 
         pref = (
-            await self.store.resolve_studio_pref(anilist_id=anilist_id, series_id=series_id)
+            await self.store.resolve_studio_pref(
+                anilist_id=anilist_id, series_id=series_id, episode_number=episode_number
+            )
             if use_studio_pref
             else None
         )
-        use_type, use_author, use_qual, _ = _merge_studio_pref(
+        use_type, use_author, use_qual, use_height = _merge_studio_pref(
             pref,
             translation_type=translation_type,
             author_pattern=author_pattern,
             quality_type=quality_type,
+            min_height=min_height,
         )
 
-        filtered = [
-            t
-            for t in translations
-            if t.is_active != 0
-            and (not use_type or t.type == use_type)
-            and (not use_qual or t.quality_type == use_qual)
-            and _author_matches(t, use_author)
-        ]
-        if not filtered and use_studio_pref:
-            filtered = [t for t in translations if t.is_active != 0]
-        filtered.sort(
-            key=lambda t: (
-                1 if t.quality_type == "bd" else 0,
-                int(t.height or 0),
-                int(t.priority or 0),
-            ),
-            reverse=True,
+        filtered, dropped = _select_ranked_translations(
+            translations,
+            use_type=use_type,
+            use_author=use_author,
+            use_qual=use_qual,
+            use_height=use_height,
+            allow_fallback=use_studio_pref,
+            explicit_type=translation_type is not None,
         )
         if not filtered:
+            if translation_type is not None:
+                raise ValueError(
+                    f"No active translation matching type '{translation_type}' "
+                    f"found for episode {episode_number}."
+                )
             raise ValueError(f"No active translation found for episode {episode_number}.")
-        return ep, translations, filtered
+
+        meta: dict[str, Any] = {"min_height": use_height}
+        if pref is not None:
+            meta["pref_scope"] = pref["scope_key"]
+        if dropped:
+            meta["pref_fallback"] = {
+                "dropped": dropped,
+                "requested": {
+                    k: v
+                    for k, v in (
+                        ("type", use_type),
+                        ("author", use_author),
+                        ("quality", use_qual),
+                    )
+                    if v is not None
+                },
+            }
+            if pref is not None:
+                meta["pref_fallback"]["scope_key"] = pref["scope_key"]
+        return ep, translations, filtered, meta
 
     async def _fetch_embed_info(self, tid: int) -> tuple[dict[str, Any] | None, str | None]:
         try:
@@ -1154,7 +1292,7 @@ class WatchabilityEngine:
         include_streams: Literal["none", "best", "all"] = "none",
     ) -> dict[str, Any]:
         """Resolve watch URL, subtitles, AniSkip, optional stream, and safe local playback."""
-        ep, translations, candidates = await self._rank_episode_translations(
+        ep, translations, candidates, sel_meta = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
             anilist_id=anilist_id,
@@ -1162,6 +1300,7 @@ class WatchabilityEngine:
             translation_type=translation_type,
             author_pattern=author_pattern,
             quality_type=quality_type,
+            min_height=min_height,
             use_studio_pref=True,
         )
         chosen = candidates[0]
@@ -1180,9 +1319,10 @@ class WatchabilityEngine:
                 streams = (info or {}).get("streams") or []
                 return max((int(s["height"] or 0) for s in streams), default=0)
 
+            effective_min_h = sel_meta.get("min_height")
             desired_min_h = (
-                min_height
-                if min_height is not None
+                effective_min_h
+                if effective_min_h is not None
                 else (720 if int(chosen.height or 0) >= 720 else None)
             )
             cur_max_h = _max_h(stream_info)
@@ -1353,6 +1493,10 @@ class WatchabilityEngine:
 
         if fallback_from:
             launched["fallback_from"] = fallback_from
+        if sel_meta.get("pref_scope"):
+            launched["pref_scope"] = sel_meta["pref_scope"]
+        if sel_meta.get("pref_fallback"):
+            launched["pref_fallback"] = sel_meta["pref_fallback"]
 
         return {
             "series_id": series_id,
@@ -1391,7 +1535,7 @@ class WatchabilityEngine:
         if not self.a365.has_token:
             raise RuntimeError("Anime365 premium access_token is required for direct stream URLs.")
 
-        _, _, candidates = await self._rank_episode_translations(
+        _, _, candidates, _ = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
             anilist_id=anilist_id,
@@ -1458,7 +1602,7 @@ class WatchabilityEngine:
         start_s = max(0.0, start_ms / 1000.0)
         dur = max(1.0, min(60.0, float(duration_sec)))
 
-        _, _, candidates = await self._rank_episode_translations(
+        _, _, candidates, _ = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
             anilist_id=anilist_id,
@@ -1562,7 +1706,7 @@ class WatchabilityEngine:
         is_single = single or duration_sec <= 0
         use_lowest = (not is_single) if lowest is None else lowest
 
-        _, _, candidates = await self._rank_episode_translations(
+        _, _, candidates, _ = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
             anilist_id=anilist_id,

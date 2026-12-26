@@ -38,7 +38,7 @@ Headless, AI-first CLI combining AniList (metadata, watchlists, relations, sched
 | 3-way merge sync or one-way prune (preview first!) | `anime365 sync --dry-run` → `--apply` (`--direction anilist_to_a365 --prune` to delete orphans) |
 | Update or delete one or many shows in one call | `anime365 update --a365 ID[,ID2,...] --status ... [--delete] [--dry-run]` |
 | Watchable backlog / ongoing radar / missing sequels | `anime365 plan watchable \| radar \| audit` |
-| Studio/BD preferences / Anki mining / catalog refresh | `anime365 prefs [list\|get\|set\|delete]`, `anime365 anki mine`, `anime365 index refresh` |
+| Studio/BD preferences (global, per-show, or per-episode) / Anki / index | `anime365 prefs [list\|get\|set\|delete] [SCOPE] [--ep SPEC]`, `anime365 anki mine`, `anime365 index refresh` |
 
 ## Output JSON Shapes (Do Not Guess Keys)
 

@@ -18,6 +18,157 @@ from typing import Any
 
 import aiosqlite
 
+_MAX_EPISODE_NUM = 100_000
+_STUDIO_SCOPE_BASE_RE = re.compile(r"^(?:global|(?:al|a365):([1-9]\d*))$")
+_STUDIO_SCOPE_EP_RE = re.compile(r"^(al|a365):([1-9]\d*):ep:(.+)$")
+
+
+def parse_episode_spec(spec: str) -> list[tuple[int, int]]:
+    """Parse episode spec like '7', '8-10', '7,11-12' into merged sorted (lo, hi) intervals."""
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("Episode spec cannot be empty.")
+    intervals: list[tuple[int, int]] = []
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            raise ValueError(f"Invalid episode spec '{spec}': empty item.")
+        if "-" in part:
+            bounds = part.split("-")
+            if len(bounds) != 2 or not bounds[0].isdigit() or not bounds[1].isdigit():
+                raise ValueError(f"Invalid episode range '{part}' in '{spec}'.")
+            lo, hi = int(bounds[0]), int(bounds[1])
+            if lo < 1 or hi < lo or hi > _MAX_EPISODE_NUM:
+                raise ValueError(
+                    f"Invalid episode range '{part}': bounds must satisfy "
+                    f"1 <= start <= end <= {_MAX_EPISODE_NUM}."
+                )
+            intervals.append((lo, hi))
+        else:
+            if not part.isdigit():
+                raise ValueError(f"Invalid episode number '{part}' in '{spec}'.")
+            num = int(part)
+            if num < 1 or num > _MAX_EPISODE_NUM:
+                raise ValueError(
+                    f"Invalid episode number '{part}': must be in 1..{_MAX_EPISODE_NUM}."
+                )
+            intervals.append((num, num))
+    intervals.sort()
+    merged: list[tuple[int, int]] = []
+    for lo, hi in intervals:
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def format_episode_intervals(intervals: list[tuple[int, int]]) -> str:
+    """Format merged sorted (lo, hi) intervals into canonical string like '7,11-12'."""
+    return ",".join(f"{lo}-{hi}" if lo != hi else str(lo) for lo, hi in intervals)
+
+
+def episode_intervals_contain(intervals: list[tuple[int, int]], episode_number: int) -> bool:
+    return any(lo <= episode_number <= hi for lo, hi in intervals)
+
+
+def episode_intervals_span(intervals: list[tuple[int, int]]) -> int:
+    return sum(hi - lo + 1 for lo, hi in intervals)
+
+
+def parse_studio_scope(scope_key: str) -> tuple[str, int | None, list[tuple[int, int]] | None]:
+    """Parse scope key into (kind, target_id, episode_intervals)."""
+    raw = scope_key.strip()
+    if raw == "global":
+        return "global", None, None
+    m_ep = _STUDIO_SCOPE_EP_RE.match(raw)
+    if m_ep:
+        kind, id_s, ep_spec = m_ep.group(1), m_ep.group(2), m_ep.group(3)
+        return kind, int(id_s), parse_episode_spec(ep_spec)
+    m_base = _STUDIO_SCOPE_BASE_RE.match(raw)
+    if m_base:
+        kind, id_s = raw.split(":", 1)
+        return kind, int(id_s), None
+    raise ValueError(
+        f"Invalid scope '{scope_key}'. Expected 'global', 'al:<id>', 'a365:<id>', "
+        "'al:<id>:ep:<spec>', or 'a365:<id>:ep:<spec>' (e.g. 'a365:8814:ep:8-10')."
+    )
+
+
+def normalize_studio_scope(scope: str, *, episodes: str | None = None) -> str:
+    """Validate and canonicalize a studio preference scope (with optional --episodes spec)."""
+    kind, target_id, intervals = parse_studio_scope(scope)
+    if episodes is not None:
+        if kind == "global":
+            raise ValueError("Cannot combine --episodes with 'global' scope.")
+        if intervals is not None:
+            raise ValueError(
+                f"Scope '{scope}' already includes ':ep:'; omit --episodes or pass base scope."
+            )
+        intervals = parse_episode_spec(episodes)
+    if kind == "global":
+        return "global"
+    base = f"{kind}:{target_id}"
+    if intervals is not None:
+        return f"{base}:ep:{format_episode_intervals(intervals)}"
+    return base
+
+
+def select_studio_pref(
+    prefs: list[dict[str, Any]],
+    *,
+    anilist_id: int | None = None,
+    series_id: int | None = None,
+    episode_number: int | None = None,
+) -> dict[str, Any] | None:
+    """Select the highest-precedence preference for (anilist_id, series_id, episode_number).
+
+    Precedence:
+      1. Episode-scoped `al:<id>:ep:<spec>` matching `episode_number` (narrowest span, newest).
+      2. Episode-scoped `a365:<id>:ep:<spec>` matching `episode_number` (narrowest span, newest).
+      3. Series-scoped `al:<id>`.
+      4. Series-scoped `a365:<id>`.
+      5. `global`.
+    """
+    if not prefs:
+        return None
+
+    by_key: dict[str, dict[str, Any]] = {}
+    al_ep_hits: list[tuple[int, int, str, dict[str, Any]]] = []
+    a365_ep_hits: list[tuple[int, int, str, dict[str, Any]]] = []
+
+    for row in prefs:
+        key = str(row.get("scope_key") or "")
+        by_key[key] = row
+        if episode_number is None or ":ep:" not in key:
+            continue
+        try:
+            kind, tid, intervals = parse_studio_scope(key)
+        except ValueError:
+            continue
+        if intervals is None or not episode_intervals_contain(intervals, episode_number):
+            continue
+        span = episode_intervals_span(intervals)
+        updated = int(row.get("updated_at") or 0)
+        if kind == "al" and anilist_id is not None and tid == anilist_id:
+            al_ep_hits.append((span, -updated, key, row))
+        elif kind == "a365" and series_id is not None and tid == series_id:
+            a365_ep_hits.append((span, -updated, key, row))
+
+    if al_ep_hits:
+        al_ep_hits.sort(key=lambda item: (item[0], item[1], item[2]))
+        return al_ep_hits[0][3]
+    if a365_ep_hits:
+        a365_ep_hits.sort(key=lambda item: (item[0], item[1], item[2]))
+        return a365_ep_hits[0][3]
+
+    if anilist_id is not None and f"al:{anilist_id}" in by_key:
+        return by_key[f"al:{anilist_id}"]
+    if series_id is not None and f"a365:{series_id}" in by_key:
+        return by_key[f"a365:{series_id}"]
+    return by_key.get("global")
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -692,19 +843,52 @@ class Store:
             return dict(row) if row else None
 
     async def resolve_studio_pref(
-        self, *, anilist_id: int | None = None, series_id: int | None = None
+        self,
+        *,
+        anilist_id: int | None = None,
+        series_id: int | None = None,
+        episode_number: int | None = None,
     ) -> dict[str, Any] | None:
-        candidates: list[str] = []
+        clauses: list[str] = ["scope_key = 'global'"]
+        params: list[Any] = []
         if anilist_id is not None:
-            candidates.append(f"al:{anilist_id}")
+            clauses.append("scope_key = ?")
+            params.append(f"al:{anilist_id}")
+            if episode_number is not None:
+                clauses.append("scope_key LIKE ?")
+                params.append(f"al:{anilist_id}:ep:%")
         if series_id is not None:
-            candidates.append(f"a365:{series_id}")
-        candidates.append("global")
-        for key in candidates:
-            pref = await self.get_studio_pref(key)
-            if pref:
-                return pref
-        return None
+            clauses.append("scope_key = ?")
+            params.append(f"a365:{series_id}")
+            if episode_number is not None:
+                clauses.append("scope_key LIKE ?")
+                params.append(f"a365:{series_id}:ep:%")
+        sql = f"SELECT * FROM studio_prefs WHERE {' OR '.join(clauses)}"
+        async with self.conn.execute(sql, params) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+        return select_studio_pref(
+            rows,
+            anilist_id=anilist_id,
+            series_id=series_id,
+            episode_number=episode_number,
+        )
+
+    async def list_episode_studio_prefs(
+        self, *, anilist_id: int | None = None, series_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if anilist_id is not None:
+            clauses.append("scope_key LIKE ?")
+            params.append(f"al:{anilist_id}:ep:%")
+        if series_id is not None:
+            clauses.append("scope_key LIKE ?")
+            params.append(f"a365:{series_id}:ep:%")
+        if not clauses:
+            return []
+        sql = f"SELECT * FROM studio_prefs WHERE {' OR '.join(clauses)} ORDER BY scope_key ASC"
+        async with self.conn.execute(sql, params) as cur:
+            return [dict(r) for r in await cur.fetchall()]
 
     async def set_studio_pref(
         self,
