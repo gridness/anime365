@@ -452,17 +452,72 @@ async def test_coverage_subs_all_path_only_and_frames(
         assert grid["grid"]["frames"] == 36
         assert grid["grid"]["cols"] == 6 and grid["grid"]["rows"] == 6
         assert len(grid["timestamps"]) == 36
-        assert grid["timestamps"][0] == "02:30"
+        # Capped 36/60 = 0.6fps (step 1.667s) preserves sub-second tenths accurately
+        assert grid["timestamps"][:3] == ["02:30.0", "02:31.7", "02:33.3"]
         assert any("360.mp4" in arg for arg in ffmpeg_cmds[-1])
-        assert any("tile=6x6" in arg for arg in ffmpeg_cmds[-1])
+        assert any("fps=0.6:round=up" in arg and "tile=6x6" in arg for arg in ffmpeg_cmds[-1])
+
+        # Standard whole-second 1fps grid keeps compact MM:SS timestamps
+        std_grid = await svc.extract_frames(
+            series_id=30071,
+            episode_number=1,
+            start_time="02:30",
+            duration_sec=3.0,
+            fps=1.0,
+        )
+        assert std_grid["timestamps"] == ["02:30", "02:31", "02:32"]
+        assert any("fps=1:round=up" in arg for arg in ffmpeg_cmds[-1])
 
         still = await svc.extract_frames(
             series_id=30071, episode_number=1, start_time="02:41", single=True
         )
         assert still["mode"] == "single"
         assert still["height"] == 1080
+        assert still["start_time"] == "02:41"
         assert Path(still["path"]).is_file()
         assert any("1080.mp4" in arg for arg in ffmpeg_cmds[-1])
+
+        # High-fps grid and fractional start_time preserve tenths (no duplicate timestamps)
+        hi_fps = await svc.extract_frames(
+            series_id=30071,
+            episode_number=1,
+            start_time="06:55",
+            duration_sec=5.0,
+            fps=2.0,
+        )
+        assert hi_fps["timestamps"] == [
+            "06:55.0",
+            "06:55.5",
+            "06:56.0",
+            "06:56.5",
+            "06:57.0",
+            "06:57.5",
+            "06:58.0",
+            "06:58.5",
+            "06:59.0",
+            "06:59.5",
+        ]
+        assert hi_fps["start_time"] == "06:55"
+
+        frac_grid = await svc.extract_frames(
+            series_id=30071,
+            episode_number=1,
+            start_time="06:56.3",
+            duration_sec=3.0,
+            fps=1.0,
+        )
+        assert frac_grid["start_time"] == "06:56.3"
+        assert frac_grid["timestamps"] == ["06:56.3", "06:57.3", "06:58.3"]
+
+        frac_still = await svc.extract_frames(
+            series_id=30071, episode_number=1, start_time="06:56.3", single=True
+        )
+        assert frac_still["start_time"] == "06:56.3"
+
+        frac_clip = await svc.extract_audio_clip(
+            series_id=30071, episode_number=1, start_time="06:56.3", duration_sec=5.0
+        )
+        assert frac_clip["start_time"] == "06:56.3"
     finally:
         await store.close()
 

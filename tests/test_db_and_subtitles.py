@@ -95,8 +95,21 @@ def test_pair_dual_lines_aligns_overlapping_dialogue() -> None:
 def test_timestamp_helpers_and_jwt_inspector() -> None:
     assert parse_timestamp_to_ms("14:22") == 862_000
     assert parse_timestamp_to_ms("01:02:03.5") == 3_723_500
+    assert parse_timestamp_to_ms("00:00.29") == 290
+    assert parse_timestamp_to_ms("06:56.3") == 416_300
     assert format_ms(862_000) == "14:22"
     assert format_ms(3_723_500) == "01:02:03"
+    assert format_ms(415_950, subsecond=True) == "06:56.0"
+    assert format_ms(416_300, subsecond=True) == "06:56.3"
+    assert format_ms(416_500, subsecond=True) == "06:56.5"
+    assert format_ms(3_723_500, subsecond=True) == "01:02:03.5"
+    assert format_ms(416_000, subsecond="auto") == "06:56"
+    assert format_ms(416_040, subsecond="auto") == "06:56"
+    assert format_ms(416_300, subsecond="auto") == "06:56.3"
+    assert format_ms(416_250, subsecond="auto") == "06:56.3"
+    for bad in ("nan", "inf", "-1", "01:nan", "not found", "01:bad"):
+        with pytest.raises(ValueError):
+            parse_timestamp_to_ms(bad)
 
     exp = int(time.time()) + 5 * 86400
     payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")

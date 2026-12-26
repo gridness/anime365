@@ -23,7 +23,7 @@ from anime365_cli.cli_output import format_quotes_compact
 from anime365_cli.config import inspect_jwt_expiry
 from anime365_cli.db import SchemaVersionError, normalize_studio_scope, parse_studio_scope
 from anime365_cli.runtime import AppContext
-from anime365_cli.subtitles import format_ms
+from anime365_cli.subtitles import format_ms, parse_timestamp_to_ms
 from anime365_cli.sync_engine import (
     ConflictPolicy,
     _status_equivalent,
@@ -144,6 +144,15 @@ def classify_error(exc: Exception) -> ServiceError:
             return AuthRequiredError(msg, hint="Run: anime365 auth anime365")
         return ServiceError(msg, code="runtime_error")
     return ServiceError(f"{type(exc).__name__}: {exc}")
+
+
+def _validate_timestamp_arg(raw: str | None) -> None:
+    if raw is None:
+        return
+    try:
+        parse_timestamp_to_ms(raw)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
 
 
 def _fmt_al_brief(al: dict[str, Any]) -> str:
@@ -1548,9 +1557,12 @@ class Anime365Service:
         quality_type: Literal["bd", "tv", "dvd"] | None = None,
         min_height: int | None = None,
         secondary_sub_lang: Literal["subRu", "subEn", "subJa", "subUk"] | None = None,
+        start_time: str | None = None,
+        paused: bool = False,
         launch_player: Literal["none", "iina", "mpv", "browser"] = "none",
         include_streams: Literal["none", "summary", "best", "all"] = "none",
     ) -> dict[str, Any]:
+        _validate_timestamp_arg(start_time)
         await self.app.ensure_ready()
         if translation_id is not None and not any(
             v is not None for v in (anilist_id, series_id, mal_id, query)
@@ -1566,6 +1578,8 @@ class Anime365Service:
                 quality_type=quality_type,
                 min_height=min_height,
                 secondary_sub_lang=secondary_sub_lang,
+                start_time=start_time,
+                paused=paused,
                 launch_player=launch_player,
                 include_streams=include_streams,
             )
@@ -1586,6 +1600,8 @@ class Anime365Service:
             quality_type=quality_type,
             min_height=min_height,
             secondary_sub_lang=secondary_sub_lang,
+            start_time=start_time,
+            paused=paused,
             launch_player=launch_player,
             include_streams=include_streams,
         )
@@ -1654,6 +1670,7 @@ class Anime365Service:
         quality_type: Literal["bd", "tv", "dvd"] | None = None,
         output_path: str | None = None,
     ) -> dict[str, Any]:
+        _validate_timestamp_arg(start_time)
         await self.app.ensure_ready()
         if translation_id is not None and not any(
             v is not None for v in (anilist_id, series_id, mal_id, query)
@@ -1710,6 +1727,7 @@ class Anime365Service:
         quality_type: Literal["bd", "tv", "dvd"] | None = None,
         output_path: str | None = None,
     ) -> dict[str, Any]:
+        _validate_timestamp_arg(start_time)
         await self.app.ensure_ready()
         if translation_id is not None and not any(
             v is not None for v in (anilist_id, series_id, mal_id, query)

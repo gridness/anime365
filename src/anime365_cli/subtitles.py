@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib
+import math
 import re
 import shutil
 import subprocess
@@ -154,8 +155,18 @@ EN_STOPWORDS = frozenset(
 )
 
 
-def format_ms(ms: int) -> str:
-    total_sec = max(0, ms) // 1000
+def format_ms(ms: int, *, subsecond: bool | Literal["auto"] = False) -> str:
+    clamped = max(0, int(ms))
+    if subsecond:
+        total_tenths = (clamped + 50) // 100
+        total_sec, tenths = divmod(total_tenths, 10)
+        h, rem = divmod(total_sec, 3600)
+        m, s = divmod(rem, 60)
+        frac = f".{tenths}" if (subsecond is True or tenths != 0) else ""
+        if h:
+            return f"{h:02d}:{m:02d}:{s:02d}{frac}"
+        return f"{m:02d}:{s:02d}{frac}"
+    total_sec = clamped // 1000
     h, rem = divmod(total_sec, 3600)
     m, s = divmod(rem, 60)
     if h:
@@ -167,22 +178,28 @@ def parse_timestamp_to_ms(raw: str | int | float) -> int:
     """Parse '14:22', '01:14:22.5', seconds, or milliseconds into milliseconds."""
     if isinstance(raw, (int, float)):
         val = float(raw)
-        if val < 0:
+        if not math.isfinite(val) or val < 0:
             raise ValueError(f"Timestamp must be non-negative: {raw!r}")
-        return int(val if val > 10_000 else val * 1000)
+        return round(val if val > 10_000 else val * 1000)
     s = raw.strip()
     if ":" not in s:
-        val = float(s)
-        if val < 0:
+        try:
+            val = float(s)
+        except ValueError as exc:
+            raise ValueError(f"Invalid timestamp: {raw!r}") from exc
+        if not math.isfinite(val) or val < 0:
             raise ValueError(f"Timestamp must be non-negative: {raw!r}")
-        return int(val if val > 10_000 else val * 1000)
-    parts = [float(p) for p in s.split(":")]
-    if any(p < 0 for p in parts):
+        return round(val if val > 10_000 else val * 1000)
+    try:
+        parts = [float(p) for p in s.split(":")]
+    except ValueError as exc:
+        raise ValueError(f"Invalid timestamp: {raw!r}") from exc
+    if any(not math.isfinite(p) or p < 0 for p in parts):
         raise ValueError(f"Timestamp must be non-negative: {raw!r}")
     if len(parts) == 2:
-        return int((parts[0] * 60 + parts[1]) * 1000)
+        return round((parts[0] * 60 + parts[1]) * 1000)
     if len(parts) == 3:
-        return int((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000)
+        return round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000)
     raise ValueError(f"Unrecognized timestamp format: {raw!r}")
 
 

@@ -183,6 +183,11 @@ def _parse_iso_ts(raw: str | None) -> int | None:
         return None
 
 
+def _format_mpv_seconds(sec: float) -> str:
+    formatted = f"{max(0.0, float(sec)):.3f}".rstrip("0").rstrip(".")
+    return formatted or "0"
+
+
 def _build_player_cmd(
     player: Literal["iina", "mpv"],
     binary: str,
@@ -190,8 +195,10 @@ def _build_player_cmd(
     *,
     primary_sub_path: str | None = None,
     secondary_sub_path: str | None = None,
+    start_sec: float | None = None,
+    paused: bool = False,
 ) -> list[str]:
-    """Build local IINA/mpv argv with explicit primary and optional dual-sub tracks."""
+    """Build local IINA/mpv argv with explicit subs and optional start/pause flags."""
     subs: list[str] = []
     if primary_sub_path:
         subs.append(primary_sub_path)
@@ -207,6 +214,14 @@ def _build_player_cmd(
             cmd.append("--mpv-sid=1")
         if len(subs) >= 2:
             cmd.append("--mpv-secondary-sid=2")
+        if start_sec is not None:
+            # Disable resume-playback so watch_later never overrides explicit --mpv-start.
+            cmd.append("--mpv-resume-playback=no")
+            cmd.append(f"--mpv-start={_format_mpv_seconds(start_sec)}")
+        if paused:
+            # IINA's PlayerCore unconditionally unpauses after load unless pauseWhenOpen is true;
+            # Cocoa NSArgumentDomain (-pauseWhenOpen YES) overrides it in-memory for this launch.
+            cmd.extend(["-pauseWhenOpen", "YES", "--mpv-pause=yes"])
         cmd.extend(urls)
         return cmd
 
@@ -217,6 +232,11 @@ def _build_player_cmd(
         cmd.append("--sid=1")
     if len(subs) >= 2:
         cmd.append("--secondary-sid=2")
+    if start_sec is not None:
+        cmd.append("--no-resume-playback")
+        cmd.append(f"--start={_format_mpv_seconds(start_sec)}")
+    if paused:
+        cmd.append("--pause=yes")
     cmd.extend(urls)
     return cmd
 
@@ -1321,10 +1341,18 @@ class WatchabilityEngine:
         quality_type: str | None = None,
         min_height: int | None = None,
         secondary_sub_lang: Literal["subRu", "subEn", "subJa", "subUk"] | None = None,
+        start_time: str | None = None,
+        paused: bool = False,
         launch_player: Literal["none", "iina", "mpv", "browser"] = "none",
         include_streams: Literal["none", "summary", "best", "all"] = "none",
     ) -> dict[str, Any]:
         """Resolve watch URL, subtitles, AniSkip, optional stream, and safe local playback."""
+        start_ms: int | None = None
+        start_sec: float | None = None
+        if start_time is not None:
+            start_ms = parse_timestamp_to_ms(start_time)
+            start_sec = max(0.0, start_ms / 1000.0)
+
         ep, translations, candidates, sel_meta = await self._rank_episode_translations(
             series_id=series_id,
             episode_number=episode_number,
@@ -1458,10 +1486,19 @@ class WatchabilityEngine:
         )
 
         launched: dict[str, Any] = {"player": launch_player, "launched": False}
-        if launch_player == "browser" and chosen.url:
-            cmd = ["open", chosen.url] if sys.platform == "darwin" else ["xdg-open", chosen.url]
-            subprocess.Popen(cmd)
-            launched = {"player": "browser", "launched": True, "url": chosen.url}
+        if launch_player == "browser":
+            if chosen.url:
+                cmd = ["open", chosen.url] if sys.platform == "darwin" else ["xdg-open", chosen.url]
+                subprocess.Popen(cmd)
+                launched = {"player": "browser", "launched": True, "url": chosen.url}
+            if start_ms is not None or paused:
+                launched["note"] = (
+                    "Browser URL launch does not seek/pause; control page <video> / "
+                    "videojs.players['main-video'] if needed."
+                )
+        elif launch_player == "none":
+            if start_ms is not None or paused:
+                launched["note"] = "--at/--pause only apply when launching --player iina or mpv."
         elif launch_player in {"iina", "mpv"}:
             if not stream_info or not stream_info.get("streams"):
                 launched["error"] = (
@@ -1488,6 +1525,8 @@ class WatchabilityEngine:
                             urls,
                             primary_sub_path=primary_sub_path,
                             secondary_sub_path=secondary_sub_path,
+                            start_sec=start_sec,
+                            paused=paused,
                         )
                         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         launched = {
@@ -1511,6 +1550,8 @@ class WatchabilityEngine:
                             urls,
                             primary_sub_path=primary_sub_path,
                             secondary_sub_path=secondary_sub_path,
+                            start_sec=start_sec,
+                            paused=paused,
                         )
                         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         launched = {
@@ -1523,6 +1564,11 @@ class WatchabilityEngine:
                         }
                         if subtitle_error:
                             launched["subtitle_error"] = subtitle_error
+
+        if start_ms is not None:
+            launched["start_time"] = format_ms(start_ms, subsecond="auto")
+        if paused:
+            launched["paused"] = True
 
         # Avoid dumping multi-KB signed CDN hex URLs into LLM context unless explicitly requested.
         returned_stream: dict[str, Any] | None = None
@@ -1750,7 +1796,7 @@ class WatchabilityEngine:
             "type": chosen.type,
             "quality_type": chosen.quality_type,
             "authors": chosen.authors_summary,
-            "start_time": format_ms(start_ms),
+            "start_time": format_ms(start_ms, subsecond="auto"),
             "duration_sec": dur,
         }
 
@@ -1859,7 +1905,7 @@ class WatchabilityEngine:
                 "type": chosen.type,
                 "quality_type": chosen.quality_type,
                 "authors": chosen.authors_summary,
-                "start_time": format_ms(start_ms),
+                "start_time": format_ms(start_ms, subsecond="auto"),
             }
 
         dur = max(1.0, min(180.0, float(duration_sec)))
@@ -1882,7 +1928,9 @@ class WatchabilityEngine:
             frames_dir.mkdir(parents=True, exist_ok=True)
             out_file = frames_dir / f"s{eff_series_id}_e{ep_tag}_t{tid}_{start_ms}ms_grid.jpg"
 
-        vf = f"fps={eff_fps:.6g},scale={width}:-2,tile={cols}x{rows}:padding=2:margin=2"
+        # round=up aligns tile i with source timestamp start + i/eff_fps (default round=near
+        # shifts every tile forward by half a sampling period).
+        vf = f"fps={eff_fps:.6g}:round=up,scale={width}:-2,tile={cols}x{rows}:padding=2:margin=2"
         cmd = [
             "ffmpeg",
             "-y",
@@ -1909,7 +1957,13 @@ class WatchabilityEngine:
             err = (proc.stderr or "").strip()[:300]
             raise RuntimeError(f"ffmpeg failed (rc={proc.returncode}): {err}")
 
-        timestamps = [format_ms(int(start_ms + i * (1000.0 / eff_fps))) for i in range(est_frames)]
+        step_ms = 1000.0 / eff_fps
+        has_fractional_step = abs(step_ms - round(step_ms / 1000.0) * 1000.0) > 1e-3
+        use_subsec = (start_ms % 1000 != 0) or has_fractional_step
+        timestamps = [
+            format_ms(round(start_ms + i * step_ms), subsecond=use_subsec)
+            for i in range(est_frames)
+        ]
         return {
             "mode": "grid",
             "path": str(out_file),
@@ -1921,7 +1975,7 @@ class WatchabilityEngine:
             "type": chosen.type,
             "quality_type": chosen.quality_type,
             "authors": chosen.authors_summary,
-            "start_time": format_ms(start_ms),
+            "start_time": format_ms(start_ms, subsecond="auto"),
             "duration_sec": dur,
             "fps": round(eff_fps, 3),
             "grid": {"cols": cols, "rows": rows, "tile_width": width, "frames": est_frames},

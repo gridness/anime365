@@ -419,6 +419,10 @@ def render_play_text(data: dict[str, Any]) -> str:
     if tr.get("watch_url"):
         lines.append(f"  watch: {tr['watch_url']}")
     pb_parts = [f"player={pb.get('player')}", f"launched={pb.get('launched')}"]
+    if pb.get("start_time"):
+        pb_parts.append(f"at={pb['start_time']}")
+    if pb.get("paused"):
+        pb_parts.append("paused=True")
     if pb.get("pref_scope"):
         pb_parts.append(f"pref={pb['pref_scope']}")
     if pb.get("pref_fallback"):
@@ -434,6 +438,8 @@ def render_play_text(data: dict[str, Any]) -> str:
     if pb.get("error"):
         pb_parts.append(f"error={pb['error']}")
     lines.append("  " + " ".join(pb_parts))
+    if pb.get("note"):
+        lines.append(f"  note: {pb['note']}")
     st = data.get("stream")
     if isinstance(st, dict):
         heights = st.get("available_heights")
@@ -457,11 +463,15 @@ def render_media_capture_text(data: dict[str, Any]) -> str:
         extra = f" grid={g.get('cols')}x{g.get('rows')}({g.get('frames')}f)"
     elif data.get("duration_sec") is not None and "mode" not in data:
         extra = f" dur={data['duration_sec']}s"
-    return (
+    lines = [
         f"{kind} s:{data.get('series_id')} ep{data.get('episode_number')} "
         f"tr:{data.get('translation_id')} @{data.get('start_time')}{extra} -> "
         f"{data.get('path')} ({data.get('bytes')} B)"
-    )
+    ]
+    ts = data.get("timestamps")
+    if ts:
+        lines.append(f"  timestamps: {', '.join(str(t) for t in ts)}")
+    return "\n".join(lines)
 
 
 def render_sync_text(data: dict[str, Any]) -> str:

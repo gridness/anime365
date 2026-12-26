@@ -122,6 +122,7 @@ def test_live_local_media_tools_and_user_db_copy_integrity(tmp_path: Path) -> No
             check=True,
             timeout=10,
         )
+        assert " fps " in out.stdout
         assert " tile " in out.stdout
         assert " scale " in out.stdout
 
@@ -139,16 +140,21 @@ def test_live_local_media_tools_and_user_db_copy_integrity(tmp_path: Path) -> No
             timeout=10,
         )
         assert out.returncode == 0
+        assert "--mpv-*" in out.stdout
+        assert "resume-playback" in out.stdout
 
     if shutil.which("mpv"):
         out = subprocess.run(
-            ["mpv", "--version"],
+            ["mpv", "--list-options"],
             capture_output=True,
             text=True,
             check=True,
             timeout=10,
         )
         assert out.returncode == 0
+        assert "--start" in out.stdout
+        assert "--pause" in out.stdout
+        assert "--resume-playback" in out.stdout
 
     real_db = default_data_dir() / "state.db"
     if real_db.is_file():

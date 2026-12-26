@@ -1,6 +1,6 @@
 ---
 name: anime365
-description: Query and control Anime365 (Smotret-Anime) and AniList via the `anime365` CLI: search anime, get Russian/English/Japanese dub/fansub/BD watch links, launch IINA/mpv, inspect or 2-way sync/prune AniList and Anime365 watchlists, fetch public subtitles, give spoiler-free episode recaps from dialogue, audit subtitle coverage/quality across fansub groups, run offline FTS5 quote search, capture timestamped video contact sheets/stills or audio clips without leaking stream URLs, triage backlogs/ongoing releases, audit missing sequels, or mine Anki cards.
+description: Query and control Anime365 (Smotret-Anime) and AniList via `anime365` CLI: search anime, resolve RU/EN/JP dub/fansub/BD watch links, launch IINA/mpv, sync/prune watchlists, fetch public subtitles, spoiler-free episode recaps, audit fansub coverage/quality, offline FTS5 quote search, video contact sheets/stills or audio clips, backlog/ongoing radar, missing sequels, or Anki card mining.
 compatibility: macOS/Linux with the `anime365` CLI installed (`uv tool install`).
 metadata:
   version: "0.2.6" # x-release-please-version
@@ -12,7 +12,7 @@ Headless, AI-first CLI combining AniList (metadata, watchlists, relations, sched
 
 ## Contract
 
-- **Output:** compact JSON on `stdout` by default (pipe directly into `jq`/`python3`). Use `--text` for concise human-readable text on query/action commands, `--pretty` for indented JSON.
+- **Output:** pass `--text` when reading stdout directly (~5–9× smaller than JSON); use default compact JSON only when piping to `jq`/`python3`.
 - **Standalone `--tid`:** `play`, `stream-url`, `clip`, `frames`, `subs get`, and `subs audit` (`--tids`) accept a translation ID without `query`, `--a365`, or `--ep`.
 - **Errors:** structured JSON on `stderr` with semantic exit codes: `2` usage/validation (fix flags, do not retry), `3` not found, `4` auth required (`anime365 auth anilist|anime365`), `5` rate-limit/network (safe to retry).
 - **Discovery:** run `anime365 <cmd> --help` for full flags or `anime365 schema --command "<cmd>"`.
@@ -21,16 +21,16 @@ Headless, AI-first CLI combining AniList (metadata, watchlists, relations, sched
 
 | Goal | Command |
 |---|---|
-| Find anime + IDs + your AniList status | `anime365 search "<query>"` |
-| Anime profile + short-OVA/ep1 `watch_urls` | `anime365 show "<query>"` (or `--a365 ID` / `--al ID`) |
+| Find anime + IDs + your AniList status | `anime365 search "<query>" [--text]` |
+| Anime profile + short-OVA/ep1 `watch_urls` + saved `prefs` | `anime365 show "<query>" [--text]` (or `--a365 ID` / `--al ID`) |
 | Dubs/subs/BD & `watch_url` for one episode | `anime365 show --a365 ID --ep N --type subRu\|voiceRu\|raw [--text]` |
 | Per-author episode coverage, ranges & sample `tid`s | `anime365 show --a365 ID --coverage [--type subRu] [--full-scan] [--text]` |
-| Resolve preferred `watch_url` (applies `prefs`) or launch IINA/mpv/browser | `anime365 play "<query>" --ep N --player none\|iina\|mpv\|browser [--type T] [--streams summary]` |
+| Resolve preferred `watch_url` (applies `prefs`) or launch IINA/mpv/browser | `anime365 play "<query>" --ep N --player none\|iina\|mpv\|browser [--type T] [--at MM:SS] [--pause] [--streams summary] [--text]` |
 | Tiled JPEG contact sheet (30s in 1 image, 0 URLs) | `anime365 frames --a365 ID --ep N --at MM:SS --duration 30 [--fps 1]` (or `--tid ID`) |
 | Single high-res still frame at exact timestamp | `anime365 frames --a365 ID --ep N --at MM:SS --single [-o out.png]` (or `--tid ID`) |
 | Cut a short MP3 clip for spoken dialogue check | `anime365 clip --a365 ID --ep N --at MM:SS --duration 10 [-o out.mp3]` (or `--tid ID`) |
 | Raw stream URL for custom `ffmpeg` pipelines (0 hex tokens) | `anime365 stream-url --a365 ID --ep N --lowest` (or `--tid ID`) |
-| Public subtitles (all lines, windowed, dual-sub, or cached file path) | `anime365 subs get --a365 ID --ep N --lang subEn [--all \| --path-only \| --tid ID]` |
+| Public subtitles (windowed around `--at`, all lines, dual-sub, or cached file path) | `anime365 subs get --a365 ID --ep N --lang subEn [--at MM:SS \| --all \| --path-only] [--tid ID] [--text]` |
 | Audit/compare all subtitle tracks on an episode (gaps, signs, ads, dupes, aligned samples) | `anime365 subs audit --a365 ID --ep N --lang subRu [--ref-lang subEn\|subJa\|none] [--tids ID1,ID2]` |
 | Spoiler-free episode recap grounded in actual dialogue | `anime365 subs get "<query>" --ep N --lang subEn --all --text` |
 | Index public subtitles into local SQLite FTS5 | `anime365 subs index --a365 ID --lang subEn --ep-start 1 --episodes 10 [--all-translations]` |
@@ -49,7 +49,7 @@ Headless, AI-first CLI combining AniList (metadata, watchlists, relations, sched
 - `show` (profile): `{ids: {anilist_id, mal_id, series_id}, anilist?: {id, title, format, episodes, my_list_entry, relations}, anime365?: {series_id, titles, total_episodes, main_episodes_available, episodes: [{episode_id, episode_number, title, type, watch_urls?}], release_summary}, studio_preference, episode_preferences?}`.
 - `show --ep N`: `{series_id, episode_number, types_available, group_totals, groups: {subRu: [{id, q, h, dur?, authors, watch_url}], ...}, aniskip: [...]}`.
 - `show --coverage`: `{series_id, total_episodes, sampled, authors: [{type, authors, episodes_covered, coverage_pct, ranges, qualities, max_height, sample_tids}]}`.
-- `play`: `{series_id, episode_id, episode_number, translation: {translation_id, type, quality_type, height, duration_s?, authors, watch_url, public_ass_url, public_vtt_url}, stream: {embed_url, available_heights?, streams?}|null, stream_error, aniskip, playback: {player, launched, pref_scope?, pref_fallback?, fallback_from?}}`.
+- `play`: `{series_id, episode_id, episode_number, translation: {translation_id, type, quality_type, height, duration_s?, authors, watch_url, public_ass_url, public_vtt_url}, stream: {embed_url, available_heights?, streams?}|null, stream_error, aniskip, playback: {player, launched, start_time?, paused?, note?, pref_scope?, pref_fallback?, fallback_from?}}`.
 - `stream-url --json`: `{url, urls, height, multipart, segment_count, series_id, episode_number, translation_id, type, quality_type, authors}` (includes signed `.url`/`.urls[]`; use `play --player none --streams summary` when you only need real heights).
 - `prefs list`: `{preferences: [{scope_key, translation_type, author_pattern, quality_type, min_height, updated_at}]}`.
 - `subs get`: `{series_id, episode_number, primary: {translation_id, lang, quality_type, authors, raw_path}, window: {start_line, end_line, total_lines, has_more}, lines_text: "MM:SS [idx] text\n..."}` (default `--format compact` uses `.lines_text` string, **not** `.lines[]`; pass `--format json` for `.lines[]`, `--all` for full episode, `--path-only` for bare `.ass`/`.vtt` path).
@@ -61,9 +61,9 @@ Headless, AI-first CLI combining AniList (metadata, watchlists, relations, sched
 ## Operational Rules
 
 1. **Skip preemptive `status`:** call `anime365 status` only after exit code `4` or if `search` reports `catalog_index.indexed == 0` (then run `anime365 index refresh`).
-2. **Watch links & prefs:** resolve a single preferred `watch_url` in 1 call via `anime365 play "<query>" --ep N --player none` (applies saved `prefs` automatically); use `anime365 show --ep N --type <type>` when listing or comparing tracks (pass `--type` or `--text` to keep output compact). Pass `--player iina|mpv|browser` only when launching playback.
-3. **Keep media & stream URLs compact:** scan scenes with `anime365 frames --at MM:SS --duration 30` (1 tiled JPEG + `timestamps[]`), cut spoken audio with `anime365 clip` only when dialogue must be verified, grab a crisp still with `anime365 frames --at MM:SS --single`, and inspect real embed resolutions safely with `anime365 play --player none --streams summary`. For custom `ffmpeg`, pass `$(anime365 stream-url --a365 ID --ep N --lowest)` inline in shell.
-4. **Use built-in audit, filter, path, and batch flags:** prefer `prefs list --a365 ID` (or `--text`) over unfiltered dumps, `subs audit` for track comparison, `subs get --tid ID --path-only` (or `.primary.raw_path`) for raw `.ass`/`.vtt` paths, `lists --all` / `subs get --all` for full output, `update --a365 ID1,ID2,...` for bulk edits, and `sync --direction anilist_to_a365 --prune` for orphan cleanup.
+2. **Watch links, playback & prefs:** resolve a single preferred `watch_url` in 1 call via `anime365 play "<query>" --ep N --player none` (applies saved `prefs` automatically); use `anime365 show --ep N --type <type> --text` when listing/comparing tracks. Pass `--player iina|mpv --at MM:SS --pause` to launch local players paused at a timestamp (or for Safari on an opened `watch_url`, control the direct `<video>` / `window.videojs.players['main-video']`, no iframe).
+3. **Keep media & stream URLs compact:** scan scenes with `anime365 frames --at MM:SS --duration 30` (1 tiled JPEG + `timestamps[]`, sub-second `MM:SS.t` for fractional steps/timestamps), cut spoken audio with `anime365 clip` only when dialogue must be verified, grab a crisp still with `anime365 frames --at MM:SS --single`, and inspect real embed resolutions safely with `anime365 play --player none --streams summary --text`. For custom `ffmpeg`, pass `$(anime365 stream-url --a365 ID --ep N --lowest)` inline in shell.
+4. **Use built-in filter, audit, path, and batch flags:** always filter `prefs list` with `--a365 ID` / `--al ID` / `--scope S` + `--text` (skip `prefs list` before `play`/`show` — both apply/report saved prefs automatically); use `subs get --at MM:SS --text` (default `±12` dialogue lines) for targeted dialogue windows, `subs audit` for track comparison, `subs get --tid ID --path-only` (or `.primary.raw_path`) for raw `.ass`/`.vtt` paths, `lists --all` / `subs get --all` for full output, `update --a365 ID1,ID2,...` for bulk edits, and `sync --direction anilist_to_a365 --prune` for orphan cleanup.
 5. **Scope multi-show subtitle audits:** start with `show --coverage --type subRu`, then run `anime365 subs audit --a365 ID --ep N --lang subRu` on **1–2 representative episodes per show** (extract audio/video only if aligned samples are tied on 1–2 lines). When delegating to parallel subagents, pass an explicit cap: `subs audit` text-only, max 2 episodes per show, return concise verdict immediately.
 6. **Spoiler-free recaps:** for "what happened in episode N" questions, read `anime365 subs get "<show>" --ep N --lang subEn --all --text` instead of searching wikis that leak later-episode spoilers.
 7. **Preview mutations:** always run `--dry-run` first before `sync --apply`, `sync --prune --apply`, `update --delete`, or `anki mine`.

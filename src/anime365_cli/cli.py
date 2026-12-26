@@ -430,6 +430,14 @@ def cmd_play(
         SubLangType | None,
         typer.Option("--sub2", help="Optional secondary softsub language for dual-sub playback."),
     ] = None,
+    at: Annotated[
+        str | None,
+        typer.Option("--at", help="Start timestamp for IINA/mpv (MM:SS, H:MM:SS, or seconds)."),
+    ] = None,
+    pause: Annotated[
+        bool,
+        typer.Option("--pause", help="Start IINA/mpv paused (useful with --at)."),
+    ] = False,
     player: Annotated[
         Literal["iina", "mpv", "browser", "none"],
         typer.Option("--player", help="Player to launch (or 'none' to resolve only)."),
@@ -472,6 +480,8 @@ def cmd_play(
             quality_type=quality,
             min_height=min_height,
             secondary_sub_lang=sub2,
+            start_time=at,
+            paused=pause,
             launch_player=player,
             include_streams=streams,
         ),

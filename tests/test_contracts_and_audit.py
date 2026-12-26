@@ -740,8 +740,11 @@ def test_text_renderers_produce_concise_non_json_text() -> None:
                 "playback": {
                     "player": "none",
                     "launched": False,
+                    "start_time": "06:56.3",
+                    "paused": True,
                     "pref_scope": "a365:2336",
                     "pref_fallback": {"dropped": ["quality"], "matched_count": 1},
+                    "note": "seek note",
                 },
             }
         ),
@@ -767,6 +770,7 @@ def test_text_renderers_produce_concise_non_json_text() -> None:
                 "path": "/tmp/x.jpg",
                 "bytes": 12345,
                 "grid": {"cols": 5, "rows": 6, "frames": 30},
+                "timestamps": ["02:30.0", "02:30.5"],
             }
         ),
         render_media_capture_text(
@@ -941,7 +945,14 @@ def test_text_renderers_produce_concise_non_json_text() -> None:
     assert "without_target_subs: 1" in samples[16]
     assert "catalog=29979 (+12 upserted) fribb=42000 (cached)" in samples[18]
     assert "EpPref: a365:2336:ep:7" in samples[2]
-    assert "pref_fallback=dropped:quality" in samples[3] and "heights: [1080]" in samples[3]
+    assert "timestamps: 02:30.0, 02:30.5" in samples[5]
+    assert (
+        "pref_fallback=dropped:quality" in samples[3]
+        and "heights: [1080]" in samples[3]
+        and "at=06:56.3" in samples[3]
+        and "paused=True" in samples[3]
+        and "note: seek note" in samples[3]
+    )
 
 
 def test_versions_aligned_across_package_skill_and_lockfile() -> None:
@@ -1050,7 +1061,12 @@ def test_standalone_tid_commands_do_not_require_series_query(
         monkeypatch.setattr(Anime365Service, method, _make_stub(method))
 
     cases = [
-        ("resolve_stream_or_play", ["play", "--tid", "101"], "translation_id", 101),
+        (
+            "resolve_stream_or_play",
+            ["play", "--tid", "101", "--at", "06:56.3", "--pause"],
+            "translation_id",
+            101,
+        ),
         ("get_stream_url", ["stream-url", "--tid", "101"], "translation_id", 101),
         ("extract_audio_clip", ["clip", "--tid", "101"], "translation_id", 101),
         ("extract_frames", ["frames", "--tid", "101"], "translation_id", 101),
@@ -1064,6 +1080,33 @@ def test_standalone_tid_commands_do_not_require_series_query(
         assert kw[tid_key] == expected_tid
         assert kw["episode_number"] is None
         assert kw.get("series_id") is None and kw.get("query") is None
+    assert recorded["resolve_stream_or_play"]["start_time"] == "06:56.3"
+    assert recorded["resolve_stream_or_play"]["paused"] is True
+
+
+def test_play_invalid_at_exits_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def make_ctx() -> AppContext:
+        cfg = Settings(
+            data_dir=tmp_path,
+            use_keyring=False,
+            _anime365_token_override="",
+            _anilist_token_override="",
+        )
+        return AppContext(settings=cfg)
+
+    monkeypatch.setattr(cli_mod, "_create_context", make_ctx)
+    # Must fail fast with EXIT_USAGE=2 (zero resolver/network calls), even when input
+    # contains "not found" and target is a non---tid title query.
+    for argv in (
+        ["play", "--tid", "101", "--at", "not-a-timestamp"],
+        ["play", "Nonexistent Anime Title", "--at", "not found"],
+        ["frames", "Nonexistent Anime Title", "--at", "not found"],
+        ["clip", "Nonexistent Anime Title", "--at", "not found"],
+    ):
+        res = runner.invoke(cli_mod.app, argv)
+        assert res.exit_code == 2, f"{argv} exited {res.exit_code}: {res.stderr}"
+        err = json.loads(res.stderr)
+        assert err["error"]["code"] == "validation_error"
 
 
 def test_skill_md_commands_flags_and_shapes_match_cli() -> None:
@@ -1180,5 +1223,15 @@ def test_skill_md_commands_flags_and_shapes_match_cli() -> None:
         assert required_doc in shapes_section, (
             f"Missing {required_doc} in SKILL.md Output JSON Shapes"
         )
-    for key in ("available_heights", "duration_s", "dur?", "anime365?:", "pref_scope?"):
+    for key in (
+        "available_heights",
+        "duration_s",
+        "dur?",
+        "anime365?:",
+        "pref_scope?",
+        "start_time?",
+        "paused?",
+        "note?",
+    ):
         assert key in shapes_section, f"Missing key {key!r} in SKILL.md Output JSON Shapes"
+    assert "--pretty" not in skill_text, "SKILL.md should steer agents to --text, not --pretty"

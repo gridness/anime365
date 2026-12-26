@@ -635,12 +635,19 @@ async def test_resolve_stream_or_play_attaches_subs_on_cold_cache_and_dual_subs(
         ["https://cdn/v.mp4"],
         primary_sub_path="/a/1.ass",
         secondary_sub_path="/b/2.ass",
+        start_sec=416.3,
+        paused=True,
     ) == [
         "/usr/local/bin/iina",
         "--no-stdin",
         f"--mpv-sub-files=/a/1.ass{os.pathsep}/b/2.ass",
         "--mpv-sid=1",
         "--mpv-secondary-sid=2",
+        "--mpv-resume-playback=no",
+        "--mpv-start=416.3",
+        "-pauseWhenOpen",
+        "YES",
+        "--mpv-pause=yes",
         "https://cdn/v.mp4",
     ]
     assert _build_player_cmd(
@@ -649,12 +656,17 @@ async def test_resolve_stream_or_play_attaches_subs_on_cold_cache_and_dual_subs(
         ["https://cdn/v.mp4"],
         primary_sub_path="/a/1.ass",
         secondary_sub_path="/b/2.ass",
+        start_sec=0.0,
+        paused=True,
     ) == [
         "/usr/local/bin/mpv",
         "--sub-file=/a/1.ass",
         "--sub-file=/b/2.ass",
         "--sid=1",
         "--secondary-sid=2",
+        "--no-resume-playback",
+        "--start=0",
+        "--pause=yes",
         "https://cdn/v.mp4",
     ]
 
@@ -695,14 +707,63 @@ async def test_resolve_stream_or_play_attaches_subs_on_cold_cache_and_dual_subs(
             anilist_id=8577,
             episode_number=1,
             translation_id=4275795,
+            start_time="06:56.3",
+            paused=True,
             launch_player="iina",
         )
         expected_ru = str(settings.subs_dir / "4275795.ass")
         assert res_iina["playback"]["launched"] is True
         assert res_iina["playback"]["primary_sub"] == expected_ru
+        assert res_iina["playback"]["start_time"] == "06:56.3"
+        assert res_iina["playback"]["paused"] is True
         assert Path(expected_ru).is_file()
         assert f"--mpv-sub-files={expected_ru}" in launched_cmds[-1]
         assert "--mpv-sid=1" in launched_cmds[-1]
+        assert "--mpv-resume-playback=no" in launched_cmds[-1]
+        assert "--mpv-start=416.3" in launched_cmds[-1]
+        assert "-pauseWhenOpen" in launched_cmds[-1]
+        assert "YES" in launched_cmds[-1]
+        assert "--mpv-pause=yes" in launched_cmds[-1]
+
+        # Browser launch with --at/--pause records clear non-fatal note
+        res_browser = await watch.resolve_stream_or_play(
+            series_id=866,
+            mal_id=None,
+            anilist_id=8577,
+            episode_number=1,
+            translation_id=4275795,
+            start_time="06:56",
+            paused=True,
+            launch_player="browser",
+        )
+        assert res_browser["playback"]["launched"] is True
+        assert res_browser["playback"]["start_time"] == "06:56"
+        assert res_browser["playback"]["paused"] is True
+        assert "videojs" in res_browser["playback"]["note"]
+
+        # --player none with --at/--pause explains those flags only apply to iina/mpv
+        res_none = await watch.resolve_stream_or_play(
+            series_id=866,
+            episode_number=1,
+            translation_id=4275795,
+            start_time="06:56",
+            paused=True,
+            launch_player="none",
+        )
+        assert res_none["playback"]["launched"] is False
+        assert res_none["playback"]["start_time"] == "06:56"
+        assert res_none["playback"]["paused"] is True
+        assert "iina or mpv" in res_none["playback"]["note"]
+
+        # Invalid --at raises ValueError before network calls
+        with pytest.raises(ValueError):
+            await watch.resolve_stream_or_play(
+                series_id=866,
+                episode_number=1,
+                translation_id=4275795,
+                start_time="not-a-timestamp",
+                launch_player="none",
+            )
 
         # Delete cached raw file on disk -> dual-sub launch in mpv re-downloads primary + secondary.
         Path(expected_ru).unlink()
@@ -713,16 +774,23 @@ async def test_resolve_stream_or_play_attaches_subs_on_cold_cache_and_dual_subs(
             episode_number=1,
             translation_id=4275795,
             secondary_sub_lang="subEn",
+            start_time="06:56.3",
+            paused=True,
             launch_player="mpv",
         )
         expected_en = str(settings.subs_dir / "4275799.ass")
         assert res_mpv["playback"]["primary_sub"] == expected_ru
         assert res_mpv["playback"]["secondary_sub"] == expected_en
+        assert res_mpv["playback"]["start_time"] == "06:56.3"
+        assert res_mpv["playback"]["paused"] is True
         assert Path(expected_ru).is_file() and Path(expected_en).is_file()
         assert f"--sub-file={expected_ru}" in launched_cmds[-1]
         assert f"--sub-file={expected_en}" in launched_cmds[-1]
         assert "--sid=1" in launched_cmds[-1]
         assert "--secondary-sid=2" in launched_cmds[-1]
+        assert "--no-resume-playback" in launched_cmds[-1]
+        assert "--start=416.3" in launched_cmds[-1]
+        assert "--pause=yes" in launched_cmds[-1]
 
         # When softsub download fails (e.g., hardsub 404), surface subtitle_error clearly.
         Path(expected_ru).unlink()
