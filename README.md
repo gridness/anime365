@@ -17,15 +17,15 @@ AI-first **Anime365 (Smotret-Anime)** + **AniList** CLI, headless 2-way 3-way-me
 
 Paste this into Antigravity, Claude Code, Codex, or any coding agent:
 
-> Install the `anime365` CLI and its bundled Agent Skill from https://github.com/gridness/anime365 (`uv tool install git+https://github.com/gridness/anime365 && anime365 skill install`), verify with `anime365 status --text`, and help me authenticate AniList/Anime365 if needed.
+> Install the `anime365` CLI and its bundled Agent Skill (`uv tool install anime365-cli && anime365 skill install`), verify with `anime365 status --text`, and help me authenticate AniList/Anime365 if needed.
 
 ### Manual (`uv`)
 
 Requires [`uv`](https://docs.astral.sh/uv/) (`brew install uv`).
 
 ```bash
-# 1. Install the CLI
-uv tool install git+https://github.com/gridness/anime365
+# 1. Install the CLI (or from main: uv tool install git+https://github.com/gridness/anime365)
+uv tool install anime365-cli
 
 # 2. Install the bundled Agent Skill (~/.agents/skills/anime365; or --target claude|codex|all)
 anime365 skill install --text
@@ -104,4 +104,4 @@ just build
 
 ## License
 
-[KPLNC-1.0](LICENSE) (`LicenseRef-KPLNC-1.0`).
+[KPLNC-1.0](https://github.com/gridness/anime365/blob/main/LICENSE) (`LicenseRef-KPLNC-1.0`).

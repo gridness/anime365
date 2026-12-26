@@ -42,7 +42,7 @@ wheels = [
 
 [[package]]
 name = "anime365-cli"
-version = "0.1.3"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiolimiter" },

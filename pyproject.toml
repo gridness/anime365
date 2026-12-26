@@ -10,6 +10,17 @@ authors = [
     { name = "gridness" },
 ]
 keywords = ["cli", "anime365", "smotret-anime", "anilist", "subtitles", "anki", "sync", "agent-skill"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
 dependencies = [
     "aiolimiter>=1.2.1",
     "aiosqlite>=0.21.0",
@@ -27,6 +38,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/gridness/anime365"
 Repository = "https://github.com/gridness/anime365"
+Issues = "https://github.com/gridness/anime365/issues"
+Changelog = "https://github.com/gridness/anime365/blob/main/CHANGELOG.md"
 
 [project.scripts]
 anime365 = "anime365_cli.cli:main"
