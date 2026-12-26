@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/gridness/anime365/compare/v0.2.0...v0.2.1) (2026-12-26)
+
+
+### Features
+
+* **cli:** add frames, coverage, sync --prune, batch update, --all/--path-only, and skill schemas ([594417b](https://github.com/gridness/anime365/commit/594417b392e55dc13f5e13b39236a2e507889fc9))
+
 ## [0.2.0](https://github.com/gridness/anime365/compare/v0.1.3...v0.2.0) (2026-12-25)
 
 
