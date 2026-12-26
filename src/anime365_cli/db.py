@@ -1118,8 +1118,26 @@ class Store:
         await self.conn.commit()
         return cur.rowcount > 0
 
-    async def list_studio_prefs(self) -> list[dict[str, Any]]:
-        async with self.conn.execute("SELECT * FROM studio_prefs ORDER BY scope_key ASC") as cur:
+    async def list_studio_prefs(self, *, scope: str | None = None) -> list[dict[str, Any]]:
+        if scope is None:
+            async with self.conn.execute(
+                "SELECT * FROM studio_prefs ORDER BY scope_key ASC"
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+        canonical = normalize_studio_scope(scope)
+        kind, _, intervals = parse_studio_scope(canonical)
+        if kind != "global" and intervals is None:
+            async with self.conn.execute(
+                "SELECT * FROM studio_prefs "
+                "WHERE scope_key = ? OR scope_key LIKE ? "
+                "ORDER BY scope_key ASC",
+                (canonical, f"{canonical}:ep:%"),
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+        async with self.conn.execute(
+            "SELECT * FROM studio_prefs WHERE scope_key = ? ORDER BY scope_key ASC",
+            (canonical,),
+        ) as cur:
             return [dict(r) for r in await cur.fetchall()]
 
     # ----- Translation Cache -----

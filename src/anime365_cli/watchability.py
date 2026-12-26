@@ -425,6 +425,8 @@ class WatchabilityEngine:
                     "authors": tr.authors_summary,
                     "watch_url": tr.url,
                 }
+                if tr.duration is not None and tr.duration > 0:
+                    item["dur"] = round(float(tr.duration))
             else:
                 item = {
                     "translation_id": int(tr.id),
@@ -432,6 +434,9 @@ class WatchabilityEngine:
                     "quality_type": tr.quality_type,
                     "height": tr.height,
                     "width": tr.width,
+                    "duration_s": (
+                        round(float(tr.duration), 2) if tr.duration is not None else None
+                    ),
                     "authors": tr.authors_summary,
                     "authors_list": tr.authors_list or [],
                     "added_date_time": tr.added_date_time,
@@ -1317,7 +1322,7 @@ class WatchabilityEngine:
         min_height: int | None = None,
         secondary_sub_lang: Literal["subRu", "subEn", "subJa", "subUk"] | None = None,
         launch_player: Literal["none", "iina", "mpv", "browser"] = "none",
-        include_streams: Literal["none", "best", "all"] = "none",
+        include_streams: Literal["none", "summary", "best", "all"] = "none",
     ) -> dict[str, Any]:
         """Resolve watch URL, subtitles, AniSkip, optional stream, and safe local playback."""
         ep, translations, candidates, sel_meta = await self._rank_episode_translations(
@@ -1354,7 +1359,12 @@ class WatchabilityEngine:
         stream_info: dict[str, Any] | None = None
         stream_error: str | None = None
         fallback_from: dict[str, Any] | None = None
-        need_embed = launch_player in {"iina", "mpv"} or include_streams != "none"
+        effective_min_h = sel_meta.get("min_height")
+        need_embed = (
+            launch_player in {"iina", "mpv"}
+            or include_streams != "none"
+            or effective_min_h is not None
+        )
 
         if self.a365.has_token and need_embed:
             stream_info, stream_error = await self._fetch_embed_info(tid)
@@ -1364,7 +1374,6 @@ class WatchabilityEngine:
                 streams = (info or {}).get("streams") or []
                 return max((int(s["height"] or 0) for s in streams), default=0)
 
-            effective_min_h = sel_meta.get("min_height")
             desired_min_h = (
                 effective_min_h
                 if effective_min_h is not None
@@ -1556,6 +1565,9 @@ class WatchabilityEngine:
                 "type": chosen.type,
                 "quality_type": chosen.quality_type,
                 "height": chosen.height,
+                "duration_s": (
+                    round(float(chosen.duration), 2) if chosen.duration is not None else None
+                ),
                 "authors": chosen.authors_summary,
                 "watch_url": chosen.url,
                 "public_ass_url": self.a365.public_subtitle_url(tid, "ass") if is_softsub else None,

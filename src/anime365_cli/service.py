@@ -946,7 +946,9 @@ class Anime365Service:
         self,
         *,
         action: Literal["list", "get", "set", "delete"] = "list",
-        scope: str = "global",
+        scope: str | None = None,
+        series_id: int | None = None,
+        anilist_id: int | None = None,
         episodes: str | None = None,
         translation_type: str | None = None,
         author_pattern: str | None = None,
@@ -954,10 +956,30 @@ class Anime365Service:
         min_height: int | None = None,
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
+        filters_set = sum(v is not None for v in (scope, series_id, anilist_id))
+        if filters_set > 1:
+            raise ValidationError("Specify at most one of --scope, --a365, or --al.")
+        resolved_scope = scope
+        if series_id is not None:
+            if series_id < 1:
+                raise ValidationError("--a365 must be a positive integer.")
+            resolved_scope = f"a365:{series_id}"
+        elif anilist_id is not None:
+            if anilist_id < 1:
+                raise ValidationError("--al must be a positive integer.")
+            resolved_scope = f"al:{anilist_id}"
+
         if action == "list":
-            return {"preferences": await self.app.store.list_studio_prefs()}
+            if episodes is not None:
+                raise ValidationError("Cannot pass --episodes with action='list'; use --scope.")
+            try:
+                prefs = await self.app.store.list_studio_prefs(scope=resolved_scope)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+            return {"preferences": prefs}
+        target_scope = "global" if resolved_scope is None else resolved_scope
         try:
-            canonical_scope = normalize_studio_scope(scope, episodes=episodes)
+            canonical_scope = normalize_studio_scope(target_scope, episodes=episodes)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
         if action == "get":
@@ -1527,7 +1549,7 @@ class Anime365Service:
         min_height: int | None = None,
         secondary_sub_lang: Literal["subRu", "subEn", "subJa", "subUk"] | None = None,
         launch_player: Literal["none", "iina", "mpv", "browser"] = "none",
-        include_streams: Literal["none", "best", "all"] = "none",
+        include_streams: Literal["none", "summary", "best", "all"] = "none",
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
         if translation_id is not None and not any(

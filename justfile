@@ -64,8 +64,12 @@ build-check: build
     uv run python -c 'import zipfile; from pathlib import Path; wheels = list(Path("dist").glob("*.whl")); assert len(wheels) == 1, wheels; exec("with zipfile.ZipFile(wheels[0]) as zf:\n names = set(zf.namelist())\n assert \"anime365_cli/skills/anime365/SKILL.md\" in names\n meta = zf.read(next(n for n in names if n.endswith(\"/METADATA\"))).decode()\n assert \"fastmcp\" not in meta.lower()\n print(\"Verified wheel:\", wheels[0].name)")'
     rm -rf dist
 
+# Verify uv.lock matches pyproject.toml
+lock-check:
+    uv lock --check
+
 # Run full offline check suite (matches CI)
-check: fmt-check lint typecheck test build-check
+check: lock-check fmt-check lint typecheck test build-check
 
 # Install local git pre-push hook running `just check`
 install-hooks:

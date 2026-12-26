@@ -36,13 +36,25 @@ from anime365_cli.cli_output import (
     emit_error,
     format_ms_compact,
     format_quotes_compact,
+    render_anki_mine_text,
+    render_difficulty_text,
+    render_index_refresh_text,
     render_lists_text,
+    render_media_capture_text,
+    render_plan_text,
+    render_play_text,
+    render_prefs_text,
     render_quotes_text,
     render_search_text,
+    render_show_text,
     render_skill_text,
     render_status_text,
     render_subs_audit_text,
+    render_subs_index_text,
     render_subs_text,
+    render_sync_text,
+    render_update_text,
+    render_watch_stats_text,
 )
 
 LAUNCHD_LABEL = "io.gridness.anime365.sync"
@@ -341,6 +353,7 @@ def cmd_show(
             ),
             text=text,
             pretty=pretty,
+            text_renderer=render_show_text,
         )
         return
 
@@ -361,6 +374,7 @@ def cmd_show(
             ),
             text=text,
             pretty=pretty,
+            text_renderer=render_show_text,
         )
         return
 
@@ -375,6 +389,7 @@ def cmd_show(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_show_text,
     )
 
 
@@ -420,8 +435,11 @@ def cmd_play(
         typer.Option("--player", help="Player to launch (or 'none' to resolve only)."),
     ] = "none",
     streams: Annotated[
-        Literal["none", "best", "all"],
-        typer.Option("--streams", help="Include signed stream URLs in JSON output."),
+        Literal["none", "summary", "best", "all"],
+        typer.Option(
+            "--streams",
+            help="Stream info in JSON: none, summary (heights only, no URLs), best, or all.",
+        ),
     ] = "none",
     text: TextOpt = False,
     pretty: PrettyOpt = False,
@@ -459,6 +477,7 @@ def cmd_play(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_play_text,
     )
 
 
@@ -595,6 +614,7 @@ def cmd_clip(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_media_capture_text,
     )
 
 
@@ -694,6 +714,7 @@ def cmd_frames(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_media_capture_text,
     )
 
 
@@ -756,6 +777,7 @@ def cmd_lists(
             lambda svc: svc.get_watch_stats(anilist_username=anilist_user),
             text=text,
             pretty=pretty,
+            text_renderer=render_watch_stats_text,
         )
         return
 
@@ -825,6 +847,7 @@ def cmd_sync(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_sync_text,
     )
 
 
@@ -954,6 +977,7 @@ def cmd_update(
             ),
             text=text,
             pretty=pretty,
+            text_renderer=render_update_text,
         )
         return
 
@@ -976,6 +1000,7 @@ def cmd_update(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_update_text,
     )
 
 
@@ -1230,6 +1255,7 @@ def cmd_subs_index(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_subs_index_text,
     )
 
 
@@ -1360,6 +1386,7 @@ def cmd_subs_difficulty(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_difficulty_text,
     )
 
 
@@ -1430,6 +1457,7 @@ def cmd_plan_watchable(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_plan_text,
     )
 
 
@@ -1456,6 +1484,7 @@ def cmd_plan_radar(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_plan_text,
     )
 
 
@@ -1490,6 +1519,7 @@ def cmd_plan_audit(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_plan_text,
     )
 
 
@@ -1507,12 +1537,36 @@ def _prefs_default(
 
 
 @prefs_app.command("list")
-def cmd_prefs_list(text: TextOpt = False, pretty: PrettyOpt = False) -> None:
-    """List all saved global and per-show studio/quality preferences."""
+def cmd_prefs_list(
+    scope: Annotated[
+        str | None,
+        typer.Option(
+            "--scope",
+            help=(
+                "Filter by scope: global, al:<id>, a365:<id> "
+                "(includes :ep: overrides), or :ep:<spec>."
+            ),
+        ),
+    ] = None,
+    a365: Annotated[
+        int | None,
+        typer.Option("--a365", min=1, help="Filter preferences for one Anime365 series ID."),
+    ] = None,
+    al: Annotated[
+        int | None,
+        typer.Option("--al", min=1, help="Filter preferences for one AniList media ID."),
+    ] = None,
+    text: TextOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    """List saved global and per-show studio/quality preferences (optionally filtered)."""
     _run_service(
-        lambda svc: svc.manage_studio_preferences(action="list"),
+        lambda svc: svc.manage_studio_preferences(
+            action="list", scope=scope, series_id=a365, anilist_id=al
+        ),
         text=text,
         pretty=pretty,
+        text_renderer=render_prefs_text,
     )
 
 
@@ -1543,6 +1597,7 @@ def cmd_prefs_get(
         lambda svc: svc.manage_studio_preferences(action="get", scope=scope, episodes=episodes),
         text=text,
         pretty=pretty,
+        text_renderer=render_prefs_text,
     )
 
 
@@ -1593,6 +1648,7 @@ def cmd_prefs_set(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_prefs_text,
     )
 
 
@@ -1623,6 +1679,7 @@ def cmd_prefs_delete(
         lambda svc: svc.manage_studio_preferences(action="delete", scope=scope, episodes=episodes),
         text=text,
         pretty=pretty,
+        text_renderer=render_prefs_text,
     )
 
 
@@ -1675,6 +1732,7 @@ def cmd_anki_mine(
         ),
         text=text,
         pretty=pretty,
+        text_renderer=render_anki_mine_text,
     )
 
 
@@ -1694,6 +1752,7 @@ def cmd_index_refresh(
         lambda svc: svc.refresh_catalog_index(force_full=full, include_fribb=fribb),
         text=text,
         pretty=pretty,
+        text_renderer=render_index_refresh_text,
     )
 
 
@@ -1728,7 +1787,7 @@ def _describe_param(param: Any, ctx: Any) -> dict[str, Any]:
     info: dict[str, Any] = {
         "name": param.name,
         "kind": getattr(param, "param_type_name", "option"),
-        "opts": list(param.opts),
+        "opts": [*param.opts, *(getattr(param, "secondary_opts", None) or [])],
         "type": type_name,
         "required": bool(param.required),
         "multiple": bool(param.multiple),

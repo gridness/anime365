@@ -1,6 +1,6 @@
 # Coding Standards (Review Checklist)
 
-Read during fresh-eyes diff review before committing or shipping. Every rule below must be checked against the diff; skip anything already enforced by `ruff`, `ty`, or `pytest`.
+Read during fresh-eyes diff review before committing or shipping. Every rule below is a judgement call; mechanical invariants (format, lint, types, lockfile, version alignment, `SKILL.md` CLI/flag/shape drift, `--text` renderers, standalone `--tid`, `db.py` `executescript()` / `busy_timeout` order) are enforced by `just check`.
 
 ## 1. Real-World Contract Fidelity
 
@@ -14,18 +14,16 @@ Read during fresh-eyes diff review before committing or shipping. Every rule bel
 - Subtitle operations that inspect signs (`--signs`, `subs audit`) must keep SQLite `subtitle_fts` populated strictly with clean dialogue.
 - Any structural change to cached JSON blobs (e.g., `translation_cache`) must bump its cache version constant to invalidate stale user rows automatically.
 
-## 3. SQLite Safety & Migrations
+## 3. SQLite Migrations & URI Safety
 
-- Set `PRAGMA busy_timeout` before `PRAGMA journal_mode=WAL` so concurrent CLI/daemon startups wait instead of failing immediately.
 - Never alter existing tables via `CREATE TABLE IF NOT EXISTS` edits; add an ordered entry to `MIGRATIONS` in `db.py` and bump `SCHEMA_VERSION`.
-- Execute migration DDL one statement at a time inside `BEGIN IMMEDIATE ... COMMIT` (never `executescript()`), commit before toggling `PRAGMA foreign_keys=OFF`, and always `rollback()` on error.
+- Run migration DDL inside `BEGIN IMMEDIATE ... COMMIT`, commit before toggling `PRAGMA foreign_keys=OFF`, and always `rollback()` on error.
 - Sync SQLite connections opening user paths via URI must percent-encode special characters (`#`, `?`).
 
 ## 4. CLI Contract & Error Semantics
 
 - Classify errors accurately in `service.py`: upstream parse/schema failures (`pydantic.ValidationError`, `SchemaVersionError`) → `EXIT_ERROR` (`1`), invalid CLI flags/input → `EXIT_USAGE` (`2`), missing entities → `EXIT_NOT_FOUND` (`3`), auth → `EXIT_AUTH` (`4`), rate-limit/network → `EXIT_RATE_LIMIT` (`5`).
-- Commands accepting standalone `--tid` / `--tids` (`play`, `stream-url`, `clip`, `frames`, `subs get`, `subs audit`) must work without requiring `query` or `--a365`/`--al`/`--mal`.
-- Every new or changed CLI command, flag, or output JSON shape must be reflected in `skills/anime365/SKILL.md` in the same change.
+- Every new or changed CLI behavior or output shape must have accurate guidance and examples in `skills/anime365/SKILL.md` in the same change.
 
 ## 5. Single Source of Truth
 
@@ -35,4 +33,3 @@ Read during fresh-eyes diff review before committing or shipping. Every rule bel
 ## 6. Release Hygiene
 
 - Never merge a `release-please` PR (`gh pr merge`) before `main` CI is green and review findings are resolved (`ci.yml` skips duplicate `release-please--*` PR runs; `release.yml` re-verifies on the tag).
-- Keep `pyproject.toml`, `src/anime365_cli/__init__.py`, `skills/anime365/SKILL.md`, and `uv.lock` versions aligned (let `release-please` bump all four atomically).

@@ -23,7 +23,7 @@ AI-first Python 3.12+ Typer CLI (`anime365`), SQLite WAL/FTS5 store, and bundled
 
 Run `just --list` for all recipes. Key gates:
 
-- `just check` — `ruff format --check`, `ruff check`, `ty check src tests`, offline `pytest`, wheel verification (matches CI; enforced by `.git/hooks/pre-push` via `just install-hooks`).
+- `just check` — `uv lock --check`, `ruff format --check`, `ruff check`, `ty check src tests`, offline `pytest`, wheel verification (matches CI; enforced by `.git/hooks/pre-push` via `just install-hooks`).
 - `just smoke` — read-only live API + local tool + copied-DB integrity smoke tests.
 - `just sync-global` — upgrade global `uv tool` from PyPI and sync bundled `SKILL.md`.
 
