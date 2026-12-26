@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.8](https://github.com/gridness/anime365/compare/v0.2.7...v0.2.8) (2026-12-26)
+
+
+### Bug Fixes
+
+* **sync:** refresh stale baselines on equal pairs and guard higher_progress rewatch merges ([b74166c](https://github.com/gridness/anime365/commit/b74166cb63b62176416076bc7e5f0531ccae8320))
+
 ## [0.2.7](https://github.com/gridness/anime365/compare/v0.2.6...v0.2.7) (2026-12-26)
 
 
