@@ -8,7 +8,7 @@ AI-first **Anime365 (Smotret-Anime)** + **AniList** CLI, headless 2-way 3-way-me
 - **Bundled Agent Skill:** ships `skills/anime365/SKILL.md` directly inside the wheel — install into Antigravity (`~/.agents/skills`), Claude (`~/.claude/skills`), or Codex (`~/.codex/skills`) via `anime365 skill install`.
 - **Headless 2-way 3-way-merge sync:** syncs Anime365's Personal List API (`/api/me/anime-list`) and AniList (`MediaListCollection` / `SaveMediaListEntry`) with **zero Anime365 paid subscription required**.
 - **Public subtitle & immersion engine:** `pysubs2` + local SQLite **FTS5** (instant offline `anime365 subs quotes` in ~60 ms), dual-sub pairing, Anki `i+1` backlog ranking, and `AnkiConnect` sentence mining.
-- **Composable media workflows:** `anime365 play` auto-falls back past fake-1080p/360p embeds and launches IINA/mpv/browser; `anime365 stream-url` prints bare signed URLs for `ffmpeg` frame/audio pipelines without dumping tokens into LLM context; `anime365 clip` cuts short MP3s directly.
+- **Composable media workflows:** `anime365 play` auto-falls back past fake-1080p/360p embeds and launches IINA/mpv/browser; `anime365 frames` captures tiled JPEG contact sheets or crisp single stills; `anime365 clip` cuts short MP3s; `anime365 stream-url` prints bare signed URLs for custom `ffmpeg` pipelines without dumping tokens into LLM context.
 - **OS-native storage:** uses `platformdirs` (`~/Library/Application Support/anime365`, `~/Library/Caches/anime365`, `~/Library/Logs/anime365` on macOS) and OS Keychain (`keyring`).
 
 ## Install
@@ -66,16 +66,17 @@ Environment overrides: `ANIME365_ACCESS_TOKEN`, `ANILIST_ACCESS_TOKEN`, `ANILIST
 | Command | Purpose |
 | :--- | :--- |
 | `anime365 search "<query>"` | Unified search across AniList & Anime365 with resolved IDs and personal status |
-| `anime365 show "<query>" [--ep N]` | Full anime profile, or grouped dubs/fansubs/BD/`watch_url`/AniSkip for one episode |
+| `anime365 show "<query>" [--ep N \| --coverage]` | Full profile, grouped episode dubs/subs/`watch_url`/AniSkip, or per-author episode coverage |
 | `anime365 play "<query>" --ep N --player iina` | Resolve best stream/subs (with 1080p fallback) and launch IINA, mpv, or browser |
-| `anime365 stream-url --a365 ID --ep N --lowest` | Print bare signed stream URL(s) for `ffmpeg` / shell pipelines |
-| `anime365 clip --a365 ID --ep N --at MM:SS` | Extract a short MP3 dialogue clip via `ffmpeg` |
-| `anime365 lists --source merged --summary` | Inspect AniList, Anime365, `watch_next`, grouped sync diffs, or `--stats` |
-| `anime365 sync --dry-run \| --apply` | 3-way merge bidirectional sync (dry-run by default) |
-| `anime365 update --a365 ID --status ...` | Atomically update/delete one anime across both platforms (`--notes-file -` supported) |
-| `anime365 subs get \| index \| quotes \| difficulty` | Public `.ass`/`.vtt` dialogue, FTS5 indexing, ~60 ms offline quote search, Anki `i+1` ranking |
+| `anime365 frames --a365 ID --ep N --at MM:SS` | Extract a tiled JPEG storyboard contact sheet or `--single` high-res still via `ffmpeg` |
+| `anime365 clip --a365 ID --ep N --at MM:SS` | Extract a short MP3 dialogue clip via `ffmpeg` (`-o`/`--output`/`--out`) |
+| `anime365 stream-url --a365 ID --ep N --lowest` | Print bare signed stream URL(s) for custom `ffmpeg` / shell pipelines |
+| `anime365 lists --source merged --summary [--all]` | Inspect AniList, Anime365, `watch_next`, grouped sync diffs, full lists, or `--stats` |
+| `anime365 sync --dry-run \| --apply [--prune]` | 3-way merge bidirectional sync or one-way prune (dry-run by default) |
+| `anime365 update --a365 ID[,ID2] --status ...` | Atomically update/delete one or many anime across both platforms (`--notes-file -` supported) |
+| `anime365 subs get \| index \| quotes \| difficulty` | Public `.ass`/`.vtt` dialogue (`--all`, `--path-only`, standalone `--tid`), FTS5 quotes, Anki `i+1` |
 | `anime365 plan watchable \| radar \| audit` | Backlog watchability, 3-stage ongoing radar with studio ETAs, missing-sequel audit |
-| `anime365 prefs list \| get \| set \| delete` | Global and per-show preferred dub/fansub studio, quality (`bd`), and min height |
+| `anime365 prefs [list \| get \| set \| delete]` | Global and per-show preferred dub/fansub studio, quality (`bd`), and min height |
 | `anime365 anki mine --tid ID --at MM:SS` | Push sentence-mining card (+ optional audio/frame) to `AnkiConnect` |
 | `anime365 index refresh` | Incrementally mirror Anime365 catalog IDs (`afterId`) + `Fribb/anime-lists` |
 | `anime365 skill status \| install \| uninstall \| print` | Manage the bundled `SKILL.md` across agent homes |

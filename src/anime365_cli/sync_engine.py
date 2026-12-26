@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections import Counter
 from typing import Any, Literal
@@ -88,8 +89,13 @@ class SyncEngine:
         dry_run: bool = False,
         conflict_policy: ConflictPolicy = "higher_progress",
         direction: Literal["both", "anilist_to_a365", "a365_to_anilist"] = "both",
+        prune: bool = False,
     ) -> dict[str, Any]:
         """Run bidirectional 3-way merge sync across both personal lists."""
+        if prune and direction == "both":
+            raise ValueError(
+                "`--prune` requires one-way `--direction` (`anilist_to_a365` or `a365_to_anilist`)."
+            )
         run_id = uuid.uuid4().hex[:12]
 
         al_entries = await self.anilist.get_user_lists()
@@ -200,6 +206,7 @@ class SyncEngine:
                 dry_run=dry_run,
                 conflict_policy=conflict_policy,
                 direction=direction,
+                prune=prune,
             )
             kind = outcome["kind"]
             if kind == "noop":
@@ -209,12 +216,38 @@ class SyncEngine:
             else:
                 actions.append(outcome)
 
+        # In one-way AniList->Anime365 prune mode, unmapped Anime365-only entries are also
+        # absent from AniList and should be deleted cleanly inside the same sync run.
+        if prune and direction == "anilist_to_a365" and unmapped_a365:
+            remaining_unmapped: list[dict[str, Any]] = []
+            for row in unmapped_a365:
+                sid = int(row["series_id"])
+                action: dict[str, Any] = {
+                    "kind": "delete_from_a365",
+                    "anilist_id": None,
+                    "series_id": sid,
+                    "title": row["title"],
+                    "unmapped": True,
+                    "payload": {
+                        "status": row["status"],
+                        "episodes": row["episodes"],
+                    },
+                }
+                if not dry_run:
+                    await self.a365.delete_from_my_anime_list(sid)
+                    await self.store.record_sync_audit(
+                        run_id, "delete_from_a365", action, series_id=sid
+                    )
+                actions.append(action)
+            unmapped_a365 = remaining_unmapped
+
         actions_by_kind = dict(sorted(Counter(a["kind"] for a in actions).items()))
         return {
             "run_id": run_id,
             "dry_run": dry_run,
             "conflict_policy": conflict_policy,
             "direction": direction,
+            "prune": prune,
             "summary": {
                 "anilist_total": len(al_entries),
                 "anime365_total": len(a365_entries),
@@ -245,14 +278,42 @@ class SyncEngine:
         dry_run: bool,
         conflict_policy: ConflictPolicy,
         direction: Literal["both", "anilist_to_a365", "a365_to_anilist"],
+        prune: bool = False,
     ) -> dict[str, Any]:
-        # Case 1: Only on AniList -> create on Anime365 (unless deleted remotely after prior sync).
+        # Case 1: Only on AniList -> create on Anime365 (or prune from AniList in a365->al prune).
         if al_entry is not None and a365_entry is None:
             title = ((al_entry.get("media") or {}).get("title") or {}).get("romaji") or str(
                 anilist_id
             )
             if direction == "a365_to_anilist":
-                return {"kind": "noop", "anilist_id": anilist_id, "series_id": series_id}
+                if not prune:
+                    return {"kind": "noop", "anilist_id": anilist_id, "series_id": series_id}
+                action: dict[str, Any] = {
+                    "kind": "delete_from_anilist",
+                    "anilist_id": anilist_id,
+                    "series_id": series_id,
+                    "title": title,
+                    "payload": {
+                        "status": str(al_entry.get("status") or ""),
+                        "progress": int(al_entry.get("progress") or 0),
+                    },
+                }
+                if not dry_run:
+                    entry_id = al_entry.get("id")
+                    if entry_id is None:
+                        existing = await self.anilist.get_list_entry_for_media(anilist_id)
+                        entry_id = existing.get("id") if existing else None
+                    if entry_id is not None:
+                        await self.anilist.delete_list_entry(int(entry_id))
+                    await self.store.delete_sync_baseline(anilist_id, series_id)
+                    await self.store.record_sync_audit(
+                        run_id,
+                        "delete_from_anilist",
+                        action,
+                        anilist_id=anilist_id,
+                        series_id=series_id,
+                    )
+                return action
             if base is not None and base.get("base_a365_status") is not None:
                 detail = {
                     "kind": "conflict",
@@ -298,11 +359,33 @@ class SyncEngine:
                 )
             return action
 
-        # Case 2: Only on Anime365 -> create on AniList.
+        # Case 2: Only on Anime365 -> create on AniList (or prune from Anime365 in al->a365 prune).
         if a365_entry is not None and al_entry is None:
             title = a365_entry.series.title
             if direction == "anilist_to_a365":
-                return {"kind": "noop", "anilist_id": anilist_id, "series_id": series_id}
+                if not prune:
+                    return {"kind": "noop", "anilist_id": anilist_id, "series_id": series_id}
+                action = {
+                    "kind": "delete_from_a365",
+                    "anilist_id": anilist_id,
+                    "series_id": series_id,
+                    "title": title,
+                    "payload": {
+                        "status": a365_entry.status,
+                        "episodes": int(a365_entry.episodes),
+                    },
+                }
+                if not dry_run:
+                    await self.a365.delete_from_my_anime_list(series_id)
+                    await self.store.delete_sync_baseline(anilist_id, series_id)
+                    await self.store.record_sync_audit(
+                        run_id,
+                        "delete_from_a365",
+                        action,
+                        anilist_id=anilist_id,
+                        series_id=series_id,
+                    )
+                return action
             if base is not None and base.get("base_al_status") is not None:
                 detail = {
                     "kind": "conflict",
@@ -785,12 +868,73 @@ class SyncEngine:
             "errors": errors,
         }
 
+    async def batch_atomic_update(
+        self,
+        *,
+        targets: list[dict[str, int]],
+        status: str | None = None,
+        progress: int | None = None,
+        score_raw: int | None = None,
+        notes: str | None = None,
+        repeat: int | None = None,
+        priority: int | None = None,
+        custom_lists: list[str] | None = None,
+        delete: bool = False,
+        target: Literal["both", "anilist", "anime365"] = "both",
+        dry_run: bool = False,
+        concurrency: int = 3,
+    ) -> dict[str, Any]:
+        """Execute atomic_update across many IDs concurrently inside one shared session."""
+        sem = asyncio.Semaphore(max(1, concurrency))
+        results: list[dict[str, Any]] = [{} for _ in targets]
+
+        async def _one(idx: int, item: dict[str, int]) -> None:
+            async with sem:
+                try:
+                    res = await self.atomic_update(
+                        anilist_id=item.get("anilist_id"),
+                        series_id=item.get("series_id"),
+                        mal_id=item.get("mal_id"),
+                        status=status,
+                        progress=progress,
+                        score_raw=score_raw,
+                        notes=notes,
+                        repeat=repeat,
+                        priority=priority,
+                        custom_lists=custom_lists,
+                        delete=delete,
+                        target=target,
+                        dry_run=dry_run,
+                    )
+                    item_errs = res.get("errors") or {}
+                    results[idx] = {"ok": not bool(item_errs), "input": item, **res}
+                except Exception as exc:
+                    results[idx] = {"ok": False, "input": item, "error": str(exc)}
+
+        await asyncio.gather(*(_one(i, item) for i, item in enumerate(targets)))
+        succeeded = sum(1 for r in results if r.get("ok"))
+        return {
+            "batch": True,
+            "dry_run": dry_run,
+            "delete": delete,
+            "target": target,
+            "total": len(targets),
+            "succeeded": succeeded,
+            "failed": len(targets) - succeeded,
+            "results": results,
+        }
+
 
 def _compact_action_line(action: dict[str, Any]) -> str:
     kind = action.get("kind", "action")
     aid = action.get("anilist_id")
     sid = action.get("series_id")
     title = action.get("title") or str(aid or sid)
+    if kind in {"delete_from_a365", "delete_from_anilist"}:
+        p = action.get("payload") or {}
+        ep = p.get("episodes") if "episodes" in p else p.get("progress")
+        id_tag = f"[al:{aid}/s:{sid}]" if aid is not None else f"[s:{sid}]"
+        return f"{kind} {id_tag} {title} ({p.get('status')} {ep}ep)"
     if kind == "merge_both":
         m = action.get("merged") or {}
         return (
@@ -836,6 +980,7 @@ def format_sync_result(
         "dry_run": result["dry_run"],
         "conflict_policy": result["conflict_policy"],
         "direction": result["direction"],
+        "prune": bool(result.get("prune", False)),
         "summary": result["summary"],
         "split_entries_skipped": result.get("split_entries_skipped") or [],
     }

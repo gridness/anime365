@@ -163,6 +163,11 @@ class Settings:
         return self.cache_dir / "clips"
 
     @property
+    def frames_dir(self) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / "frames"
+
+    @property
     def daemon_log_path(self) -> Path:
         assert self.log_dir is not None
         return self.log_dir / "sync-daemon.log"
@@ -173,6 +178,7 @@ class Settings:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.subs_dir.mkdir(parents=True, exist_ok=True)
         self.clips_dir.mkdir(parents=True, exist_ok=True)
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
     def load_config_json(self) -> dict[str, Any]:

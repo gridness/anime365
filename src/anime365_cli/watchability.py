@@ -10,12 +10,14 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import shutil
 import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -33,6 +35,23 @@ CACHE_TTL_AIRING = 15 * 60
 CACHE_TTL_FINISHED_BD = 7 * 86400
 CACHE_TTL_FINISHED_TV = 24 * 3600
 MAX_FULL_MATRIX_EPISODES = 120
+
+
+def _format_episode_ranges(ep_nums: list[int]) -> str:
+    """Compress sorted unique episode ints into compact ranges like '1-12,14,16-24'."""
+    if not ep_nums:
+        return ""
+    ordered = sorted(set(ep_nums))
+    parts: list[str] = []
+    start = prev = ordered[0]
+    for num in ordered[1:]:
+        if num == prev + 1:
+            prev = num
+            continue
+        parts.append(f"{start}-{prev}" if start != prev else str(start))
+        start = prev = num
+    parts.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(parts)
 
 
 def _merge_studio_pref(
@@ -397,6 +416,134 @@ class WatchabilityEngine:
         if truncated_groups:
             out["truncated_groups"] = truncated_groups
         return out
+
+    async def get_series_coverage(
+        self,
+        *,
+        series_id: int,
+        anilist_id: int | None = None,
+        title: str | None = None,
+        translation_type: str | None = None,
+        quality_type: str | None = None,
+        author_pattern: str | None = None,
+        full_scan: bool = False,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Per-author episode coverage, ranges, qualities, and sample tids in one call."""
+        if full_scan:
+            series = await self.a365.get_series_by_id(
+                series_id, fields=["id", "isAiring", "episodes", "titles"]
+            )
+            if not title and series.titles:
+                title = series.titles.romaji or series.titles.en or series.titles.ru
+            main_eps = sorted(
+                (
+                    (ep_num, int(ep.id))
+                    for ep in (series.episodes or [])
+                    if (ep_num := parse_main_episode_int(ep)) is not None
+                ),
+                key=lambda item: item[0],
+            )
+            ep_id_to_num = {eid: num for num, eid in main_eps}
+            translations = await self.a365.get_translations_for_episodes(
+                [eid for _, eid in main_eps]
+            )
+            per_ep: dict[str, list[dict[str, Any]]] = {str(num): [] for num, _ in main_eps}
+            for tr in translations:
+                if tr.is_active == 0 or tr.episode_id is None:
+                    continue
+                ep_num = ep_id_to_num.get(int(tr.episode_id))
+                if ep_num is None:
+                    continue
+                per_ep[str(ep_num)].append(
+                    {
+                        "id": int(tr.id),
+                        "type": str(tr.type or "unknown"),
+                        "quality_type": tr.quality_type,
+                        "height": tr.height,
+                        "authors": tr.authors_summary or "",
+                        "authors_list": tr.authors_list or [],
+                    }
+                )
+            total_eps = len(main_eps)
+            sampled = False
+            sampled_count = total_eps
+        else:
+            matrix = await self.get_series_release_matrix(series_id, force_refresh=force_refresh)
+            per_ep = matrix.get("per_episode") or {}
+            total_eps = int(matrix.get("total_main_episodes") or len(per_ep))
+            sampled = bool(matrix.get("sampled"))
+            sampled_count = int(matrix.get("sampled_episodes_count") or len(per_ep))
+
+        pat = author_pattern.strip().lower() if author_pattern else None
+        # Aggregate by (type, authors) -> episode -> best (rank, tid, quality, height)
+        by_group: dict[tuple[str, str], dict[int, tuple[tuple[int, int], int, str, int]]] = {}
+        for ep_str, trs in per_ep.items():
+            ep_num = int(ep_str)
+            for tr in trs:
+                t_type = str(tr.get("type") or "unknown")
+                if translation_type and t_type != translation_type:
+                    continue
+                q_type = str(tr.get("quality_type") or "unknown")
+                if quality_type and q_type != quality_type:
+                    continue
+                authors = str(tr.get("authors") or "(unknown)")
+                if pat:
+                    hay = f"{authors} {' '.join(tr.get('authors_list') or [])}".lower()
+                    if pat not in hay and fuzz.partial_ratio(pat, hay) < 82:
+                        continue
+                h = int(tr.get("height") or 0)
+                rank = (1 if q_type == "bd" else 0, h)
+                ep_map = by_group.setdefault((t_type, authors), {})
+                prev = ep_map.get(ep_num)
+                if prev is None or rank > prev[0]:
+                    ep_map[ep_num] = (rank, int(tr["id"]), q_type, h)
+
+        denom = sampled_count if sampled else total_eps
+        authors_rows: list[dict[str, Any]] = []
+        for (t_type, authors), ep_map in by_group.items():
+            ep_nums = sorted(ep_map.keys())
+            qual_counts = Counter(ep_map[e][2] for e in ep_nums)
+            max_h = max((ep_map[e][3] for e in ep_nums), default=0)
+            sample_eps = list(dict.fromkeys([ep_nums[0], ep_nums[len(ep_nums) // 2], ep_nums[-1]]))
+            sample_tids = {str(e): ep_map[e][1] for e in sample_eps}
+            authors_rows.append(
+                {
+                    "type": t_type,
+                    "authors": authors,
+                    "episodes_covered": len(ep_nums),
+                    "coverage_pct": round(100.0 * len(ep_nums) / denom, 1) if denom else 0.0,
+                    "ranges": _format_episode_ranges(ep_nums),
+                    "qualities": dict(sorted(qual_counts.items())),
+                    "max_height": max_h,
+                    "sample_tids": sample_tids,
+                }
+            )
+
+        authors_rows.sort(
+            key=lambda x: (
+                int(x["episodes_covered"]),
+                int(x["qualities"].get("bd", 0)),
+                int(x["max_height"]),
+                x["authors"],
+            ),
+            reverse=True,
+        )
+        return {
+            "series_id": series_id,
+            "anilist_id": anilist_id,
+            "title": title,
+            "total_episodes": total_eps,
+            "sampled": sampled,
+            "sampled_episodes_count": sampled_count,
+            "filter": {
+                "type": translation_type,
+                "quality": quality_type,
+                "author": author_pattern,
+            },
+            "authors_count": len(authors_rows),
+            "authors": authors_rows,
+        }
 
     async def find_watchable(
         self,
@@ -1383,4 +1530,169 @@ class WatchabilityEngine:
             "authors": chosen.authors_summary,
             "start_time": format_ms(start_ms),
             "duration_sec": dur,
+        }
+
+    async def extract_frames(
+        self,
+        *,
+        series_id: int,
+        episode_number: int,
+        start_time: str = "00:00",
+        duration_sec: float = 30.0,
+        fps: float = 1.0,
+        single: bool = False,
+        tile_width: int = 320,
+        max_frames: int = 36,
+        lowest: bool | None = None,
+        anilist_id: int | None = None,
+        translation_id: int | None = None,
+        translation_type: str | None = "raw",
+        author_pattern: str | None = None,
+        quality_type: str | None = None,
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Extract a compact tiled JPEG storyboard grid or single high-res still via ffmpeg."""
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("ffmpeg is required on PATH to extract video frames.")
+        if not self.a365.has_token:
+            raise RuntimeError("Anime365 premium access_token is required to extract video frames.")
+
+        start_ms = parse_timestamp_to_ms(start_time)
+        start_s = max(0.0, start_ms / 1000.0)
+        is_single = single or duration_sec <= 0
+        use_lowest = (not is_single) if lowest is None else lowest
+
+        _, _, candidates = await self._rank_episode_translations(
+            series_id=series_id,
+            episode_number=episode_number,
+            anilist_id=anilist_id,
+            translation_id=translation_id,
+            translation_type=translation_type if translation_id is None else None,
+            author_pattern=author_pattern,
+            quality_type=quality_type,
+            use_studio_pref=False,
+        )
+        chosen = candidates[0]
+        tid = int(chosen.id)
+        embed = await self.a365.get_translation_embed(tid)
+        single_streams = [s for s in (embed.stream or []) if len(s.urls) == 1]
+        if not single_streams:
+            raise RuntimeError(
+                f"No single-segment stream available for translation {tid} "
+                "(requires Anime365 premium and non-multipart stream)."
+            )
+        picked = (
+            min(single_streams, key=lambda s: int(s.height or 9999))
+            if use_lowest
+            else max(single_streams, key=lambda s: int(s.height or 0))
+        )
+        stream_url = picked.urls[0]
+
+        if is_single:
+            if output_path:
+                out_file = Path(output_path).expanduser().resolve()
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                frames_dir = self.settings.frames_dir
+                frames_dir.mkdir(parents=True, exist_ok=True)
+                out_file = frames_dir / f"s{series_id}_e{episode_number}_t{tid}_{start_ms}ms.png"
+
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{start_s:.3f}",
+                "-i",
+                stream_url,
+                "-frames:v",
+                "1",
+                str(out_file),
+            ]
+            proc = await asyncio.to_thread(
+                subprocess.run, cmd, capture_output=True, text=True, timeout=45
+            )
+            if proc.returncode != 0 or not out_file.is_file():
+                err = (proc.stderr or "").strip()[:300]
+                raise RuntimeError(f"ffmpeg failed (rc={proc.returncode}): {err}")
+
+            return {
+                "mode": "single",
+                "path": str(out_file),
+                "bytes": out_file.stat().st_size,
+                "series_id": series_id,
+                "episode_number": episode_number,
+                "translation_id": tid,
+                "height": picked.height,
+                "type": chosen.type,
+                "quality_type": chosen.quality_type,
+                "authors": chosen.authors_summary,
+                "start_time": format_ms(start_ms),
+            }
+
+        dur = max(1.0, min(180.0, float(duration_sec)))
+        cap_frames = max(1, min(36, int(max_frames)))
+        eff_fps = max(0.1, min(4.0, float(fps)))
+        est_frames = max(1, int(math.ceil(dur * eff_fps)))
+        if est_frames > cap_frames:
+            eff_fps = cap_frames / dur
+            est_frames = cap_frames
+
+        cols = min(6, max(1, math.ceil(math.sqrt(est_frames))))
+        rows = math.ceil(est_frames / cols)
+        width = max(160, min(640, int(tile_width)))
+
+        if output_path:
+            out_file = Path(output_path).expanduser().resolve()
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            frames_dir = self.settings.frames_dir
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            out_file = frames_dir / f"s{series_id}_e{episode_number}_t{tid}_{start_ms}ms_grid.jpg"
+
+        vf = f"fps={eff_fps:.6g},scale={width}:-2,tile={cols}x{rows}:padding=2:margin=2"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{start_s:.3f}",
+            "-i",
+            stream_url,
+            "-t",
+            f"{dur:.3f}",
+            "-vf",
+            vf,
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            str(out_file),
+        ]
+        proc = await asyncio.to_thread(
+            subprocess.run, cmd, capture_output=True, text=True, timeout=60
+        )
+        if proc.returncode != 0 or not out_file.is_file():
+            err = (proc.stderr or "").strip()[:300]
+            raise RuntimeError(f"ffmpeg failed (rc={proc.returncode}): {err}")
+
+        timestamps = [format_ms(int(start_ms + i * (1000.0 / eff_fps))) for i in range(est_frames)]
+        return {
+            "mode": "grid",
+            "path": str(out_file),
+            "bytes": out_file.stat().st_size,
+            "series_id": series_id,
+            "episode_number": episode_number,
+            "translation_id": tid,
+            "height": picked.height,
+            "type": chosen.type,
+            "quality_type": chosen.quality_type,
+            "authors": chosen.authors_summary,
+            "start_time": format_ms(start_ms),
+            "duration_sec": dur,
+            "fps": round(eff_fps, 3),
+            "grid": {"cols": cols, "rows": rows, "tile_width": width, "frames": est_frames},
+            "timestamps": timestamps,
         }

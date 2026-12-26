@@ -102,7 +102,10 @@ app = _make_app(
 )
 subs_app = _make_app("Public subtitle fetch, SQLite FTS5 indexing, quote search, and difficulty.")
 plan_app = _make_app("Backlog watchability, ongoing release radar, and franchise sequel audit.")
-prefs_app = _make_app("Manage global and per-show studio, quality, and resolution preferences.")
+prefs_app = _make_app(
+    "Manage global and per-show studio, quality, and resolution preferences.",
+    no_args_is_help=False,
+)
 anki_app = _make_app("Mine sentence cards into Anki via AnkiConnect.")
 index_app = _make_app("Manage local Anime365 catalog index and Fribb ID mapping.")
 auth_app = _make_app("Manage AniList and Anime365 Keychain credentials.")
@@ -259,17 +262,33 @@ def cmd_show(
         int | None,
         typer.Option("--ep", help="Episode number (returns grouped episode releases)."),
     ] = None,
+    coverage: Annotated[
+        bool,
+        typer.Option(
+            "--coverage",
+            help="Show per-author episode coverage, ranges, qualities, and sample tids.",
+        ),
+    ] = False,
+    full_scan: Annotated[
+        bool,
+        typer.Option(
+            "--full-scan",
+            help="Scan every episode for --coverage (even >120 ep shows; bypasses sampling).",
+        ),
+    ] = False,
     tr_type: Annotated[
         str | None,
-        typer.Option("--type", help="Filter episode releases by type (subRu/voiceRu/subEn/raw)."),
+        typer.Option(
+            "--type", help="Filter episode releases/coverage by type (subRu/voiceRu/raw)."
+        ),
     ] = None,
     quality: Annotated[
         QualityType | None,
-        typer.Option("--quality", help="Filter episode releases by source quality (bd/tv/dvd)."),
+        typer.Option("--quality", help="Filter episode releases/coverage by quality (bd/tv/dvd)."),
     ] = None,
     author: Annotated[
         str | None,
-        typer.Option("--author", help="Filter episode releases by studio/translator substring."),
+        typer.Option("--author", help="Filter episode releases/coverage by studio substring."),
     ] = None,
     spoilers: Annotated[
         bool, typer.Option("--spoilers", help="Include spoiler tags on anime profile.")
@@ -293,9 +312,28 @@ def cmd_show(
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
-    """Get full anime profile, or grouped dubs/subs/watch_url when --ep is passed."""
+    """Get full anime profile, grouped episode releases (--ep), or author coverage (--coverage)."""
     if not any(v is not None for v in (query, al, a365, mal)):
         emit_error(ValueError("Provide a title query or one of --al, --a365, --mal."), text=text)
+    if ep is not None and coverage:
+        emit_error(ValueError("Specify either --ep or --coverage, not both."), text=text)
+
+    if coverage:
+        _run_service(
+            lambda svc: svc.get_series_coverage(
+                anilist_id=al,
+                series_id=a365,
+                mal_id=mal,
+                query=query,
+                translation_type=tr_type,
+                quality_type=quality,
+                author_pattern=author,
+                full_scan=full_scan,
+            ),
+            text=text,
+            pretty=pretty,
+        )
+        return
 
     if ep is not None:
         _run_service(
@@ -480,7 +518,8 @@ def cmd_clip(
         QualityType | None, typer.Option("--quality", help="Source quality (bd/tv/dvd).")
     ] = None,
     output: Annotated[
-        str | None, typer.Option("-o", "--output", help="Optional destination .mp3 path.")
+        str | None,
+        typer.Option("-o", "--output", "--out", help="Optional destination .mp3 path."),
     ] = None,
     text: TextOpt = False,
     pretty: PrettyOpt = False,
@@ -494,6 +533,92 @@ def cmd_clip(
             episode_number=ep,
             start_time=at,
             duration_sec=duration,
+            anilist_id=al,
+            series_id=a365,
+            mal_id=mal,
+            query=query,
+            translation_id=tid,
+            translation_type=tr_type,
+            author_pattern=author,
+            quality_type=quality,
+            output_path=output,
+        ),
+        text=text,
+        pretty=pretty,
+    )
+
+
+@app.command("frames")
+def cmd_frames(
+    query: Annotated[str | None, typer.Argument(help="Anime title query.")] = None,
+    ep: Annotated[int, typer.Option("--ep", help="Episode number.")] = 1,
+    at: Annotated[
+        str, typer.Option("--at", help="Start timestamp (MM:SS, H:MM:SS, or seconds).")
+    ] = "00:00",
+    duration: Annotated[
+        float,
+        typer.Option(
+            "--duration",
+            min=0.0,
+            max=180.0,
+            help="Window duration in seconds for grid contact sheet (0 or --single = 1 still).",
+        ),
+    ] = 30.0,
+    fps: Annotated[
+        float,
+        typer.Option("--fps", min=0.1, max=4.0, help="Frames/sec for contact sheet (capped <=36)."),
+    ] = 1.0,
+    single: Annotated[
+        bool,
+        typer.Option(
+            "--single", help="Extract one high-res still frame at --at instead of a grid."
+        ),
+    ] = False,
+    width: Annotated[
+        int, typer.Option("--width", min=160, max=640, help="Tile width in pixels for grid mode.")
+    ] = 320,
+    max_frames: Annotated[
+        int, typer.Option("--max-frames", min=1, max=36, help="Max tiles in contact sheet.")
+    ] = 36,
+    lowest: Annotated[
+        bool | None,
+        typer.Option(
+            "--lowest/--hi-res",
+            help="Stream resolution (default: --lowest for grid, --hi-res for --single).",
+        ),
+    ] = None,
+    al: Annotated[int | None, typer.Option("--al", help="AniList media ID.")] = None,
+    a365: Annotated[int | None, typer.Option("--a365", help="Anime365 series ID.")] = None,
+    mal: Annotated[int | None, typer.Option("--mal", help="MyAnimeList ID.")] = None,
+    tid: Annotated[int | None, typer.Option("--tid", help="Explicit translation ID.")] = None,
+    tr_type: Annotated[
+        str | None, typer.Option("--type", help="Video track type (default: raw).")
+    ] = "raw",
+    author: Annotated[str | None, typer.Option("--author", help="Studio substring.")] = None,
+    quality: Annotated[
+        QualityType | None, typer.Option("--quality", help="Source quality (bd/tv/dvd).")
+    ] = None,
+    output: Annotated[
+        str | None,
+        typer.Option("-o", "--output", "--out", help="Optional destination .jpg/.png path."),
+    ] = None,
+    text: TextOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    """Extract a tiled JPEG storyboard contact sheet or 1 high-res still via ffmpeg (0 URLs)."""
+    if not any(v is not None for v in (query, al, a365, mal)):
+        emit_error(ValueError("Provide a title query or one of --al, --a365, --mal."), text=text)
+
+    _run_service(
+        lambda svc: svc.extract_frames(
+            episode_number=ep,
+            start_time=at,
+            duration_sec=duration,
+            fps=fps,
+            single=single,
+            tile_width=width,
+            max_frames=max_frames,
+            lowest=lowest,
             anilist_id=al,
             series_id=a365,
             mal_id=mal,
@@ -555,6 +680,10 @@ def cmd_lists(
     ] = None,
     offset: Annotated[int, typer.Option("--offset", min=0, help="Pagination offset.")] = 0,
     limit: Annotated[int, typer.Option("--limit", min=1, max=200, help="Page size.")] = 50,
+    fetch_all: Annotated[
+        bool,
+        typer.Option("--all", help="Return all matching items without pagination cap."),
+    ] = False,
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
@@ -580,6 +709,7 @@ def cmd_lists(
             anilist_username=anilist_user,
             offset=offset,
             limit=limit,
+            fetch_all=fetch_all,
         ),
         text=text,
         pretty=pretty,
@@ -602,6 +732,13 @@ def cmd_sync(
     direction: Annotated[
         SyncDirectionType, typer.Option("--direction", help="Sync direction.")
     ] = "both",
+    prune: Annotated[
+        bool,
+        typer.Option(
+            "--prune",
+            help="Delete target-only entries absent from source (requires one-way --direction).",
+        ),
+    ] = False,
     actions: Annotated[
         Literal["compact", "none", "full"],
         typer.Option("--actions", help="Action list verbosity in JSON output."),
@@ -619,6 +756,7 @@ def cmd_sync(
             dry_run=not apply,
             conflict_policy=policy,
             direction=direction,
+            prune=prune,
             include_actions=actions,
             refresh_index=refresh_index,
         ),
@@ -627,12 +765,39 @@ def cmd_sync(
     )
 
 
+def _parse_id_list(values: list[str] | None, flag: str) -> list[int]:
+    if not values:
+        return []
+    out: list[int] = []
+    for raw in values:
+        for tok in raw.split(","):
+            s = tok.strip()
+            if not s:
+                continue
+            try:
+                out.append(int(s))
+            except ValueError as exc:
+                raise ValueError(f"Invalid integer '{s}' for {flag}.") from exc
+    return list(dict.fromkeys(out))
+
+
 @app.command("update")
 def cmd_update(
     query: Annotated[str | None, typer.Argument(help="Anime title query.")] = None,
-    al: Annotated[int | None, typer.Option("--al", help="AniList media ID.")] = None,
-    a365: Annotated[int | None, typer.Option("--a365", help="Anime365 series ID.")] = None,
-    mal: Annotated[int | None, typer.Option("--mal", help="MyAnimeList ID.")] = None,
+    al: Annotated[
+        list[str] | None,
+        typer.Option("--al", help="AniList media ID (repeatable or comma-separated for batch)."),
+    ] = None,
+    a365: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--a365", help="Anime365 series ID (repeatable or comma-separated for batch)."
+        ),
+    ] = None,
+    mal: Annotated[
+        list[str] | None,
+        typer.Option("--mal", help="MyAnimeList ID (repeatable or comma-separated for batch)."),
+    ] = None,
     status: Annotated[
         ListStatusType | None, typer.Option("--status", help="New watchlist status.")
     ] = None,
@@ -667,8 +832,15 @@ def cmd_update(
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
-    """Atomically update or delete one anime across AniList and Anime365."""
-    if not any(v is not None for v in (query, al, a365, mal)):
+    """Atomically update or delete one or many anime across AniList and Anime365."""
+    try:
+        al_ids = _parse_id_list(al, "--al")
+        a365_ids = _parse_id_list(a365, "--a365")
+        mal_ids = _parse_id_list(mal, "--mal")
+    except ValueError as exc:
+        emit_error(exc, text=text)
+
+    if not any((query, al_ids, a365_ids, mal_ids)):
         emit_error(ValueError("Provide a title query or one of --al, --a365, --mal."), text=text)
     if notes is not None and notes_file is not None:
         emit_error(ValueError("Specify either --notes or --notes-file, not both."), text=text)
@@ -683,11 +855,50 @@ def cmd_update(
                 emit_error(ValueError(f"Notes file not found: {p}"), text=text)
             resolved_notes = p.read_text(encoding="utf-8")
 
+    is_batch = len(al_ids) > 1 or len(a365_ids) > 1 or len(mal_ids) > 1
+    if is_batch:
+        provided_groups = [
+            (key, ids)
+            for key, ids in (
+                ("anilist_id", al_ids),
+                ("series_id", a365_ids),
+                ("mal_id", mal_ids),
+            )
+            if ids
+        ]
+        if query or len(provided_groups) != 1:
+            emit_error(
+                ValueError(
+                    "Batch update accepts multiple IDs for one ID type (--al, --a365, or --mal)."
+                ),
+                text=text,
+            )
+        id_key, id_vals = provided_groups[0]
+        batch_targets = [{id_key: val} for val in id_vals]
+        _run_service(
+            lambda svc: svc.batch_update_watch_progress(
+                targets=batch_targets,
+                status=status,
+                progress=progress,
+                score_raw=score,
+                notes=resolved_notes,
+                repeat=repeat,
+                priority=priority,
+                custom_lists=custom_list,
+                delete=delete,
+                target=target,
+                dry_run=dry_run,
+            ),
+            text=text,
+            pretty=pretty,
+        )
+        return
+
     _run_service(
         lambda svc: svc.update_watch_progress(
-            anilist_id=al,
-            series_id=a365,
-            mal_id=mal,
+            anilist_id=al_ids[0] if al_ids else None,
+            series_id=a365_ids[0] if a365_ids else None,
+            mal_id=mal_ids[0] if mal_ids else None,
             query=query,
             status=status,
             progress=progress,
@@ -711,7 +922,7 @@ def cmd_update(
 @subs_app.command("get")
 def cmd_subs_get(
     query: Annotated[str | None, typer.Argument(help="Anime title query.")] = None,
-    ep: Annotated[int, typer.Option("--ep", help="Episode number.")] = 1,
+    ep: Annotated[int | None, typer.Option("--ep", help="Episode number (default: 1).")] = None,
     al: Annotated[int | None, typer.Option("--al", help="AniList media ID.")] = None,
     a365: Annotated[int | None, typer.Option("--a365", help="Anime365 series ID.")] = None,
     mal: Annotated[int | None, typer.Option("--mal", help="MyAnimeList ID.")] = None,
@@ -723,7 +934,8 @@ def cmd_subs_get(
         typer.Option("--sub2", help="Secondary subtitle language for dual-sub alignment."),
     ] = None,
     tid: Annotated[
-        int | None, typer.Option("--tid", help="Explicit subtitle translation ID.")
+        int | None,
+        typer.Option("--tid", help="Explicit subtitle translation ID (works standalone too)."),
     ] = None,
     author: Annotated[
         str | None, typer.Option("--author", help="Subtitle author/studio substring.")
@@ -741,6 +953,19 @@ def cmd_subs_get(
     limit: Annotated[
         int, typer.Option("--limit", min=1, max=250, help="Max lines to return.")
     ] = 80,
+    fetch_all: Annotated[
+        bool, typer.Option("--all", help="Return all episode dialogue lines without 250-line cap.")
+    ] = False,
+    path_only: Annotated[
+        bool,
+        typer.Option(
+            "--path-only",
+            help="Ensure .ass/.vtt is cached and print bare local path (or JSON with --json).",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit JSON metadata alongside --path-only.")
+    ] = False,
     signs: Annotated[
         bool, typer.Option("--signs", help="Include ASS signs/typesetting lines.")
     ] = False,
@@ -752,12 +977,45 @@ def cmd_subs_get(
     pretty: PrettyOpt = False,
 ) -> None:
     """Fetch public .ass/.vtt episode dialogue (100% free, no Anime365 auth needed)."""
-    if not any(v is not None for v in (query, al, a365, mal)):
-        emit_error(ValueError("Provide a title query or one of --al, --a365, --mal."), text=text)
+    if not any(v is not None for v in (query, al, a365, mal, tid)):
+        emit_error(
+            ValueError("Provide a title query or one of --al, --a365, --mal, --tid."), text=text
+        )
+
+    ep_num = (
+        ep
+        if ep is not None
+        else (
+            None
+            if tid is not None and not any(v is not None for v in (query, al, a365, mal))
+            else 1
+        )
+    )
+    if path_only:
+        res = _run_service(
+            lambda svc: svc.get_episode_subtitles(
+                episode_number=ep_num,
+                anilist_id=al,
+                series_id=a365,
+                mal_id=mal,
+                query=query,
+                primary_lang=lang,
+                translation_id=tid,
+                author_pattern=author,
+                path_only=True,
+                include_signs=signs,
+            ),
+            emit_output=False,
+        )
+        if as_json or pretty:
+            emit(res, pretty=pretty)
+        else:
+            sys.stdout.write(f"{res['raw_path']}\n")
+        return
 
     _run_service(
         lambda svc: svc.get_episode_subtitles(
-            episode_number=ep,
+            episode_number=ep_num,
             anilist_id=al,
             series_id=a365,
             mal_id=mal,
@@ -771,6 +1029,7 @@ def cmd_subs_get(
             context_lines=context,
             offset=offset,
             limit=limit,
+            fetch_all=fetch_all,
             include_signs=signs,
             output_format=fmt,
         ),
@@ -1093,6 +1352,16 @@ def cmd_plan_audit(
 
 
 # ---------- Studio Preferences ----------
+
+
+@prefs_app.callback(invoke_without_command=True)
+def _prefs_default(
+    ctx: typer.Context,
+    text: TextOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    if ctx.invoked_subcommand is None:
+        cmd_prefs_list(text=text, pretty=pretty)
 
 
 @prefs_app.command("list")

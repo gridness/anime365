@@ -552,6 +552,36 @@ class Anime365Service:
             max_per_type=max_per_type,
         )
 
+    async def get_series_coverage(
+        self,
+        *,
+        anilist_id: int | None = None,
+        series_id: int | None = None,
+        mal_id: int | None = None,
+        query: str | None = None,
+        translation_type: str | None = None,
+        quality_type: Literal["bd", "tv", "dvd"] | None = None,
+        author_pattern: str | None = None,
+        full_scan: bool = False,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        await self.app.ensure_ready()
+        resolved = await self.app.resolver.resolve(
+            anilist_id=anilist_id, series_id=series_id, mal_id=mal_id, query=query
+        )
+        if not resolved.series_id:
+            raise NotFoundError("Could not map anime to an Anime365 series_id.")
+        return await self.app.watchability.get_series_coverage(
+            series_id=resolved.series_id,
+            anilist_id=resolved.anilist_id,
+            title=resolved.title,
+            translation_type=translation_type,
+            quality_type=quality_type,
+            author_pattern=author_pattern,
+            full_scan=full_scan,
+            force_refresh=force_refresh,
+        )
+
     # ----- 3. Personal Lists, Updates, Studio Prefs & Sync -----
 
     async def get_my_lists(
@@ -569,12 +599,23 @@ class Anime365Service:
         anilist_username: str | None = None,
         offset: int = 0,
         limit: int = 50,
+        fetch_all: bool = False,
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
         q = query.lower().strip() if query else None
 
         if source == "watch_next":
-            items = await self.app.a365.get_watch_next(limit=min(limit, 100), offset=offset)
+            if fetch_all:
+                items = []
+                cur_off = offset
+                for _ in range(5):
+                    chunk = await self.app.a365.get_watch_next(limit=100, offset=cur_off)
+                    items.extend(chunk)
+                    if len(chunk) < 100:
+                        break
+                    cur_off += len(chunk)
+            else:
+                items = await self.app.a365.get_watch_next(limit=min(limit, 100), offset=offset)
             out = [
                 {
                     "series_id": it.series.id,
@@ -618,7 +659,7 @@ class Anime365Service:
                 if not q or q in e.series.title.lower()
             ]
             total = len(rows)
-            page_rows = rows[offset : offset + limit]
+            page_rows = rows[offset:] if fetch_all else rows[offset : offset + limit]
             return {
                 "source": "anime365",
                 "total": total,
@@ -663,7 +704,7 @@ class Anime365Service:
 
         if source == "anilist" or not self.app.a365.has_token:
             total = len(al_rows)
-            page_rows = al_rows[offset : offset + limit]
+            page_rows = al_rows[offset:] if fetch_all else al_rows[offset : offset + limit]
             return {
                 "source": "anilist",
                 "note": (
@@ -779,15 +820,16 @@ class Anime365Service:
                 if diff_kind
                 else ["split", "both_diff", "only_anilist", "only_anime365"]
             )
-            per_cat_cap = limit if diff_kind else min(limit, 30)
+            per_cat_cap = None if fetch_all else (limit if diff_kind else min(limit, 30))
             categories: dict[str, Any] = {}
             for cat in cats:
                 cat_rows = [m for m in merged if m["diff_kind"] == cat]
+                slice_rows = cat_rows if per_cat_cap is None else cat_rows[:per_cat_cap]
                 categories[cat] = {
                     "total": len(cat_rows),
-                    "returned": min(len(cat_rows), per_cat_cap),
-                    "truncated": max(0, len(cat_rows) - per_cat_cap),
-                    "items": [_compact_merged_line(m) for m in cat_rows[:per_cat_cap]],
+                    "returned": len(slice_rows),
+                    "truncated": max(0, len(cat_rows) - len(slice_rows)),
+                    "items": [_compact_merged_line(m) for m in slice_rows],
                 }
             return {"source": "merged", "summary": summary, "categories": categories}
 
@@ -798,7 +840,7 @@ class Anime365Service:
             filtered = [m for m in filtered if not m["in_sync"]]
 
         total = len(filtered)
-        page_rows = filtered[offset : offset + limit]
+        page_rows = filtered[offset:] if fetch_all else filtered[offset : offset + limit]
         items_out: list[Any] = (
             [_compact_merged_line(m) for m in page_rows]
             if (compact and (diff_kind or only_out_of_sync))
@@ -850,6 +892,38 @@ class Anime365Service:
             dry_run=dry_run,
         )
 
+    async def batch_update_watch_progress(
+        self,
+        *,
+        targets: list[dict[str, int]],
+        status: str | None = None,
+        progress: int | None = None,
+        score_raw: int | None = None,
+        notes: str | None = None,
+        repeat: int | None = None,
+        priority: int | None = None,
+        custom_lists: list[str] | None = None,
+        delete: bool = False,
+        target: Literal["both", "anilist", "anime365"] = "both",
+        dry_run: bool = False,
+        concurrency: int = 3,
+    ) -> dict[str, Any]:
+        await self.app.ensure_ready()
+        return await self.app.sync_engine.batch_atomic_update(
+            targets=targets,
+            status=status,
+            progress=progress,
+            score_raw=score_raw,
+            notes=notes,
+            repeat=repeat,
+            priority=priority,
+            custom_lists=custom_lists,
+            delete=delete,
+            target=target,
+            dry_run=dry_run,
+            concurrency=concurrency,
+        )
+
     async def manage_studio_preferences(
         self,
         *,
@@ -888,6 +962,7 @@ class Anime365Service:
         dry_run: bool = True,
         conflict_policy: ConflictPolicy = "higher_progress",
         direction: Literal["both", "anilist_to_a365", "a365_to_anilist"] = "both",
+        prune: bool = False,
         include_actions: Literal["none", "compact", "full"] = "compact",
         refresh_index: bool = False,
     ) -> dict[str, Any]:
@@ -899,6 +974,7 @@ class Anime365Service:
             dry_run=dry_run,
             conflict_policy=conflict_policy,
             direction=direction,
+            prune=prune,
         )
         out = format_sync_result(res, include_actions=include_actions)
         if catalog_refresh is not None:
@@ -967,7 +1043,7 @@ class Anime365Service:
     async def get_episode_subtitles(
         self,
         *,
-        episode_number: int,
+        episode_number: int | None = 1,
         anilist_id: int | None = None,
         series_id: int | None = None,
         mal_id: int | None = None,
@@ -981,19 +1057,43 @@ class Anime365Service:
         context_lines: int = 12,
         offset: int = 0,
         limit: int = 80,
+        fetch_all: bool = False,
+        path_only: bool = False,
         include_signs: bool = False,
         output_format: Literal["compact", "json"] = "compact",
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
+        if translation_id is not None and not any(
+            v is not None for v in (anilist_id, series_id, mal_id, query)
+        ):
+            return await self.app.subtitles.get_episode_dialogue(
+                series_id=None,
+                anilist_id=None,
+                episode_number=episode_number,
+                primary_lang=primary_lang,
+                secondary_lang=secondary_lang,
+                translation_id=translation_id,
+                author_pattern=author_pattern,
+                at_time=at_time,
+                around_line=around_line,
+                context_lines=context_lines,
+                offset=offset,
+                limit=limit,
+                fetch_all=fetch_all,
+                path_only=path_only,
+                include_signs=include_signs,
+                output_format=output_format,
+            )
         resolved = await self.app.resolver.resolve(
             anilist_id=anilist_id, series_id=series_id, mal_id=mal_id, query=query
         )
         if not resolved.series_id:
             raise NotFoundError("Could not map anime to an Anime365 series_id.")
+        ep_num = (episode_number if episode_number is not None else 1) + resolved.episode_offset
         return await self.app.subtitles.get_episode_dialogue(
             series_id=resolved.series_id,
             anilist_id=resolved.anilist_id,
-            episode_number=episode_number + resolved.episode_offset,
+            episode_number=ep_num,
             primary_lang=primary_lang,
             secondary_lang=secondary_lang,
             translation_id=translation_id,
@@ -1003,6 +1103,8 @@ class Anime365Service:
             context_lines=context_lines,
             offset=offset,
             limit=limit,
+            fetch_all=fetch_all,
+            path_only=path_only,
             include_signs=include_signs,
             output_format=output_format,
         )
@@ -1422,6 +1524,51 @@ class Anime365Service:
             episode_number=episode_number + resolved.episode_offset,
             start_time=start_time,
             duration_sec=duration_sec,
+            anilist_id=resolved.anilist_id,
+            translation_id=translation_id,
+            translation_type=translation_type,
+            author_pattern=author_pattern,
+            quality_type=quality_type,
+            output_path=output_path,
+        )
+
+    async def extract_frames(
+        self,
+        *,
+        episode_number: int,
+        start_time: str = "00:00",
+        duration_sec: float = 30.0,
+        fps: float = 1.0,
+        single: bool = False,
+        tile_width: int = 320,
+        max_frames: int = 36,
+        lowest: bool | None = None,
+        anilist_id: int | None = None,
+        series_id: int | None = None,
+        mal_id: int | None = None,
+        query: str | None = None,
+        translation_id: int | None = None,
+        translation_type: str | None = "raw",
+        author_pattern: str | None = None,
+        quality_type: Literal["bd", "tv", "dvd"] | None = None,
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
+        await self.app.ensure_ready()
+        resolved = await self.app.resolver.resolve(
+            anilist_id=anilist_id, series_id=series_id, mal_id=mal_id, query=query
+        )
+        if not resolved.series_id:
+            raise NotFoundError("Could not map anime to an Anime365 series_id.")
+        return await self.app.watchability.extract_frames(
+            series_id=resolved.series_id,
+            episode_number=episode_number + resolved.episode_offset,
+            start_time=start_time,
+            duration_sec=duration_sec,
+            fps=fps,
+            single=single,
+            tile_width=tile_width,
+            max_frames=max_frames,
+            lowest=lowest,
             anilist_id=resolved.anilist_id,
             translation_id=translation_id,
             translation_type=translation_type,

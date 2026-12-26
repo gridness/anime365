@@ -434,9 +434,9 @@ class SubtitleEngine:
     async def get_episode_dialogue(
         self,
         *,
-        series_id: int,
-        anilist_id: int | None,
-        episode_number: int,
+        series_id: int | None = None,
+        anilist_id: int | None = None,
+        episode_number: int | None = None,
         primary_lang: Literal["subJa", "subEn", "subRu", "subUk"] = "subJa",
         secondary_lang: Literal["subRu", "subEn", "subJa", "subUk"] | None = None,
         translation_id: int | None = None,
@@ -446,65 +446,116 @@ class SubtitleEngine:
         context_lines: int = 12,
         offset: int = 0,
         limit: int = 80,
+        fetch_all: bool = False,
+        path_only: bool = False,
         include_signs: bool = False,
         output_format: Literal["compact", "json"] = "json",
     ) -> dict[str, Any]:
         """Fetch cleaned episode subtitles with optional dual-sub alignment & windowing."""
-        series = await self.a365.get_series_by_id(series_id)
-        episodes = series.episodes or []
-        ep = next((e for e in episodes if parse_main_episode_int(e) == episode_number), None)
-        if ep is None:
-            raise ValueError(f"Episode {episode_number} not found in Anime365 series {series_id}.")
+        translations: list[Translation] = []
+        ep_id = 0
+        resolved_sid = series_id or 0
+        resolved_ep_num = episode_number
 
-        translations = await self.a365.get_translations_for_episodes([int(ep.id)])
-
-        if translation_id is not None:
-            primary_tr = next((t for t in translations if int(t.id) == translation_id), None)
-            if primary_tr is None:
-                primary_tr = await self.a365.get_translation_by_id(translation_id)
+        if translation_id is not None and series_id is None:
+            primary_tr = await self.a365.get_translation_by_id(translation_id)
+            resolved_sid = int(primary_tr.series_id or 0)
+            ep_id = int(primary_tr.episode_id or 0)
+            if resolved_ep_num is None and primary_tr.episode is not None:
+                resolved_ep_num = parse_main_episode_int(primary_tr.episode)
+            if anilist_id is None and primary_tr.series is not None:
+                anilist_id = primary_tr.series.anilist_id
             doc, primary_lines = await self.ensure_indexed(
                 primary_tr,
                 anilist_id=anilist_id,
-                episode_int=episode_number,
+                episode_int=resolved_ep_num,
                 include_signs=include_signs,
+                require_raw_file=path_only,
             )
+            if secondary_lang and not path_only and ep_id:
+                translations = await self.a365.get_translations_for_episodes([ep_id])
         else:
-            candidates = self.rank_subtitle_translations(
-                translations,
-                lang_type=primary_lang,
-                author_pattern=author_pattern,
-            )
-            if author_pattern:
-                pat = author_pattern.lower().strip()
-                matched = [
-                    t
-                    for t in candidates
-                    if pat in f"{t.authors_summary or ''} {' '.join(t.authors_list or [])}".lower()
-                ]
-                if not matched:
-                    avail_authors = sorted(
-                        {t.authors_summary for t in candidates if t.authors_summary}
+            if series_id is None or episode_number is None:
+                raise ValueError("Provide series_id + episode_number or explicit translation_id.")
+            series = await self.a365.get_series_by_id(series_id)
+            episodes = series.episodes or []
+            ep = next((e for e in episodes if parse_main_episode_int(e) == episode_number), None)
+            if ep is None:
+                raise ValueError(
+                    f"Episode {episode_number} not found in Anime365 series {series_id}."
+                )
+            ep_id = int(ep.id)
+            translations = await self.a365.get_translations_for_episodes([ep_id])
+
+            if translation_id is not None:
+                primary_tr = next((t for t in translations if int(t.id) == translation_id), None)
+                if primary_tr is None:
+                    primary_tr = await self.a365.get_translation_by_id(translation_id)
+                doc, primary_lines = await self.ensure_indexed(
+                    primary_tr,
+                    anilist_id=anilist_id,
+                    episode_int=episode_number,
+                    include_signs=include_signs,
+                    require_raw_file=path_only,
+                )
+            else:
+                candidates = self.rank_subtitle_translations(
+                    translations,
+                    lang_type=primary_lang,
+                    author_pattern=author_pattern,
+                )
+                if author_pattern:
+                    pat = author_pattern.lower().strip()
+                    matched = [
+                        t
+                        for t in candidates
+                        if pat
+                        in f"{t.authors_summary or ''} {' '.join(t.authors_list or [])}".lower()
+                    ]
+                    if not matched:
+                        avail_authors = sorted(
+                            {t.authors_summary for t in candidates if t.authors_summary}
+                        )
+                        raise ValueError(
+                            f"No {primary_lang} subtitles matching author '{author_pattern}' on "
+                            f"ep {episode_number} of series {series_id}. Available: {avail_authors}"
+                        )
+                    candidates = matched
+                resolved_primary = await self.ensure_first_available(
+                    candidates,
+                    anilist_id=anilist_id,
+                    episode_int=episode_number,
+                    include_signs=include_signs,
+                    require_raw_file=path_only,
+                )
+                if resolved_primary is None:
+                    avail = sorted(
+                        {t.type for t in translations if t.type and t.type.startswith("sub")}
                     )
                     raise ValueError(
-                        f"No {primary_lang} subtitles matching author '{author_pattern}' on "
-                        f"ep {episode_number} of series {series_id}. Available: {avail_authors}"
+                        f"No downloadable {primary_lang} softsubs on ep {episode_number} "
+                        f"of series {series_id}. Available sub types: {avail}"
                     )
-                candidates = matched
-            resolved_primary = await self.ensure_first_available(
-                candidates,
-                anilist_id=anilist_id,
-                episode_int=episode_number,
-                include_signs=include_signs,
-            )
-            if resolved_primary is None:
-                avail = sorted(
-                    {t.type for t in translations if t.type and t.type.startswith("sub")}
-                )
+                primary_tr, doc, primary_lines = resolved_primary
+
+        if path_only:
+            raw_path = doc.get("raw_path")
+            if not raw_path or not Path(str(raw_path)).is_file():
                 raise ValueError(
-                    f"No downloadable {primary_lang} softsubs on ep {episode_number} "
-                    f"of series {series_id}. Available sub types: {avail}"
+                    f"Subtitle file for translation {int(primary_tr.id)} is not cached on disk."
                 )
-            primary_tr, doc, primary_lines = resolved_primary
+            return {
+                "series_id": resolved_sid,
+                "anilist_id": anilist_id,
+                "episode_number": resolved_ep_num,
+                "episode_id": ep_id,
+                "translation_id": int(primary_tr.id),
+                "lang": primary_tr.type,
+                "quality_type": primary_tr.quality_type,
+                "authors": primary_tr.authors_summary,
+                "raw_path": str(raw_path),
+                "total_lines": len(primary_lines),
+            }
 
         sec_doc: dict[str, Any] | None = None
         working_lines: list[dict[str, Any]]
@@ -517,7 +568,7 @@ class SubtitleEngine:
             resolved_sec = await self.ensure_first_available(
                 sec_candidates,
                 anilist_id=anilist_id,
-                episode_int=episode_number,
+                episode_int=resolved_ep_num,
                 include_signs=include_signs,
             )
             if resolved_sec is not None:
@@ -546,6 +597,9 @@ class SubtitleEngine:
         elif around_line is not None:
             start = max(0, around_line - context_lines)
             end = min(total, around_line + context_lines + 1)
+        elif fetch_all:
+            start = max(0, offset)
+            end = total
         else:
             start = max(0, offset)
             end = min(total, start + max(1, min(limit, 250)))
@@ -564,6 +618,7 @@ class SubtitleEngine:
                 "lang": sec_doc["lang"],
                 "quality_type": sec_doc.get("quality_type"),
                 "authors": sec_doc.get("authors"),
+                "raw_path": sec_doc.get("raw_path"),
                 "timing_matched": sec_doc.get("quality_type") == primary_tr.quality_type,
             }
             if sec_doc
@@ -579,15 +634,16 @@ class SubtitleEngine:
                     line_s = f"{line_s} || {sec_txt}"
                 formatted.append(line_s)
             return {
-                "series_id": series_id,
+                "series_id": resolved_sid,
                 "anilist_id": anilist_id,
-                "episode_number": episode_number,
-                "episode_id": int(ep.id),
+                "episode_number": resolved_ep_num,
+                "episode_id": ep_id,
                 "primary": {
                     "translation_id": int(primary_tr.id),
                     "lang": primary_tr.type,
                     "quality_type": primary_tr.quality_type,
                     "authors": primary_tr.authors_summary,
+                    "raw_path": doc.get("raw_path"),
                 },
                 "secondary": sec_meta,
                 "window": window_meta,
@@ -595,10 +651,10 @@ class SubtitleEngine:
             }
 
         return {
-            "series_id": series_id,
+            "series_id": resolved_sid,
             "anilist_id": anilist_id,
-            "episode_number": episode_number,
-            "episode_id": int(ep.id),
+            "episode_number": resolved_ep_num,
+            "episode_id": ep_id,
             "primary": {
                 "translation_id": int(primary_tr.id),
                 "lang": primary_tr.type,
