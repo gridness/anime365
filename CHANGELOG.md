@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.7](https://github.com/gridness/anime365/compare/v0.2.6...v0.2.7) (2026-12-26)
+
+
+### Features
+
+* **cli,skill:** add play --at/--pause, align subsecond frames timestamps, and tighten skill steering ([cdd9207](https://github.com/gridness/anime365/commit/cdd9207ef19eed8d331f0df358d56cde8412ebc5))
+
 ## [0.2.6](https://github.com/gridness/anime365/compare/v0.2.5...v0.2.6) (2026-12-26)
 
 
