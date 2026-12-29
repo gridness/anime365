@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.9](https://github.com/gridness/anime365/compare/v0.2.8...v0.2.9) (2026-12-29)
+
+
+### Features
+
+* **cli,subs,skill:** add moment command, offset-aligned subs audit, text renderer fixes, and tracked pre-push hook ([9002e0f](https://github.com/gridness/anime365/commit/9002e0f839284dc7488615c3726ef71322316a97))
+
 ## [0.2.8](https://github.com/gridness/anime365/compare/v0.2.7...v0.2.8) (2026-12-26)
 
 
