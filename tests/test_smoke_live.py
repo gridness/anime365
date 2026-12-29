@@ -93,7 +93,26 @@ def test_live_subs_audit_dungeon_meshi_ep1(tmp_path: Path, monkeypatch: pytest.M
     ok_tracks = [t for t in data["tracks"] if t["status"] == "ok"]
     assert len(ok_tracks) >= 1
     assert any(t["dialogue_lines"] > 50 for t in ok_tracks)
+    assert all("offset_s" in t for t in ok_tracks)
     assert len(data["samples"]) >= 1
+    assert all("BBBBBB" not in (s.get("ref") or "") for s in data["samples"])
+
+
+def test_live_moment_248824(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANIME365_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ANIME365_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("ANIME365_NO_KEYRING", "1")
+    res = runner.invoke(
+        cli_mod.app,
+        ["moment", "https://smotret-anime.org/moments/248824"],
+    )
+    assert res.exit_code == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["moment_id"] == 248824
+    assert data["series_id"] == 21189
+    assert data["episode_number"] == 1
+    assert data["available_heights"]
+    assert "streams" not in data
 
 
 @pytest.mark.asyncio

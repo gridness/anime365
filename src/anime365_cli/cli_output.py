@@ -156,6 +156,41 @@ def render_status_text(data: dict[str, Any]) -> str:
         "subtitle_lines",
     }
     lines.append("Cache: " + ", ".join(f"{k}={v}" for k, v in counts.items() if k in key_tables))
+    events = data.get("recent_sync_events")
+    if events:
+        lines.append("Recent sync events:")
+        for ev in events:
+            raw_detail = ev.get("detail")
+            detail: dict[str, Any] = raw_detail if isinstance(raw_detail, dict) else {}
+            title = detail.get("title") or ""
+            raw_payload = detail.get("payload")
+            payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+            raw_merged = detail.get("merged")
+            merged: dict[str, Any] = raw_merged if isinstance(raw_merged, dict) else {}
+            id_parts: list[str] = []
+            if ev.get("anilist_id") is not None:
+                id_parts.append(f"al:{ev['anilist_id']}")
+            if ev.get("series_id") is not None:
+                id_parts.append(f"s:{ev['series_id']}")
+            ids_s = f" [{'/'.join(id_parts)}]" if id_parts else ""
+            prog = (
+                payload.get("progress")
+                if payload.get("progress") is not None
+                else (
+                    payload.get("episodes")
+                    if payload.get("episodes") is not None
+                    else merged.get("progress")
+                )
+            )
+            st = payload.get("status") or merged.get("al_status") or merged.get("a365_status")
+            chg_parts: list[str] = []
+            if st:
+                chg_parts.append(str(st))
+            if prog is not None:
+                chg_parts.append(f"{prog}ep")
+            chg_s = f" -> {' '.join(chg_parts)}" if chg_parts else ""
+            title_s = f" {title}" if title else ""
+            lines.append(f"  {ev.get('action') or '?'}{ids_s}{title_s}{chg_s}")
     return "\n".join(lines)
 
 
@@ -167,19 +202,95 @@ def render_search_text(data: dict[str, Any]) -> str:
         for it in al.get("items") or []:
             ml = it.get("my_list")
             ml_s = f" [{ml['status']} {ml.get('progress') or 0}ep]" if ml else ""
-            lines.append(
-                f"  al:{it['anilist_id']} s:{it['series_id']} | {it.get('title_romaji')} "
-                f"({it.get('format')} {it.get('year')}, {it.get('episodes')}ep){ml_s}"
-            )
+            sid_s = f" s:{it['series_id']}" if it.get("series_id") is not None else ""
+            fmt = it.get("format") or "?"
+            year = it.get("year")
+            meta_head = f"{fmt} {year}" if year is not None else str(fmt)
+            eps = it.get("episodes")
+            eps_s = f"{eps}ep" if eps is not None else "?ep"
+            title = it.get("title_romaji") or it.get("title_en") or "?"
+            lines.append(f"  al:{it['anilist_id']}{sid_s} | {title} ({meta_head}, {eps_s}){ml_s}")
     a3 = data.get("anime365")
     if a3:
         lines.append(f"[Anime365: {a3.get('count', 0)}]")
         for it in a3.get("items") or []:
-            lines.append(
-                f"  s:{it['series_id']} al:{it['anilist_id']} | {it.get('title_romaji')} / "
-                f"{it.get('title_ru')} ({it.get('type')} {it.get('year')}) {it.get('url')}"
-            )
+            aid_s = f" al:{it['anilist_id']}" if it.get("anilist_id") is not None else ""
+            t_rom = it.get("title_romaji")
+            t_ru = it.get("title_ru")
+            if t_rom and t_ru and t_ru != t_rom:
+                title = f"{t_rom} / {t_ru}"
+            else:
+                title = t_rom or t_ru or "?"
+            t_kind = it.get("type") or "?"
+            year = it.get("year")
+            meta = f"{t_kind} {year}" if year is not None else str(t_kind)
+            url_s = f" {it['url']}" if it.get("url") else ""
+            lines.append(f"  s:{it['series_id']}{aid_s} | {title} ({meta}){url_s}")
     return "\n".join(lines) or "No results."
+
+
+def _fmt_list_item(it: dict[str, Any], *, source: str | None = None) -> str:
+    # 1. Merged view dict (non-diff or --full)
+    if "anilist" in it or "anime365" in it or "diff_kind" in it:
+        id_parts: list[str] = []
+        if it.get("anilist_id") is not None:
+            id_parts.append(f"al:{it['anilist_id']}")
+        if it.get("series_id") is not None:
+            id_parts.append(f"s:{it['series_id']}")
+        ids_s = "/".join(id_parts) or "?"
+        title = it.get("title") or ids_s
+        kind = it.get("diff_kind")
+        kind_s = f" [{kind}]" if kind and kind != "in_sync" else ""
+        al = it.get("anilist")
+        a3 = it.get("anime365")
+        side_parts: list[str] = []
+        if isinstance(al, dict):
+            al_st = al.get("status") or "?"
+            side_parts.append(f"AL:{al_st} {al.get('progress') or 0}ep ★{al.get('score_raw') or 0}")
+        if isinstance(a3, dict):
+            a3_st = a3.get("status") or "?"
+            side_parts.append(f"A365:{a3_st} {a3.get('episodes') or 0}ep ★{a3.get('score') or 0}")
+        sides = " vs ".join(side_parts)
+        return f"[{ids_s}] {title}{kind_s}" + (f" | {sides}" if sides else "")
+
+    # 2. Watch-next item
+    if source == "watch_next" or "episode_id" in it or "list_status" in it:
+        ep_int = it.get("episode_int")
+        ep_lbl = f"ep{ep_int}" if ep_int else f"eid{it.get('episode_id') or '?'}"
+        status_s = f" [{it['list_status']}]" if it.get("list_status") else ""
+        date_s = f" ({it['display_date']})" if it.get("display_date") else ""
+        return f"s:{it.get('series_id')} {ep_lbl} | {it.get('title') or '?'}{status_s}{date_s}"
+
+    # 3. AniList list entry
+    if "anilist_id" in it:
+        title = it.get("title") or "?"
+        title_en = it.get("title_en")
+        en_s = f" ({title_en})" if title_en and title_en != title else ""
+        prog = it.get("progress") or 0
+        eps = it.get("episodes_total")
+        ep_s = f"{prog}/{eps}" if eps is not None else f"{prog}/?"
+        score = it.get("score_raw") or 0
+        rep = it.get("repeat") or 0
+        rep_s = f" rep={rep}" if rep else ""
+        avg = it.get("average_score")
+        avg_s = f" avg={avg}" if avg is not None else ""
+        return (
+            f"al:{it['anilist_id']} | {title}{en_s} "
+            f"[{it.get('status') or '?'} {ep_s} ★{score}{rep_s}{avg_s}]"
+        )
+
+    # 4. Anime365 personal list entry
+    if "series_id" in it:
+        rew = it.get("rewatches") or 0
+        rew_s = f" rep={rew}" if rew else ""
+        a3_st = it.get("status") or "?"
+        return (
+            f"s:{it['series_id']} | {it.get('title') or '?'} "
+            f"[{a3_st} {it.get('episodes') or 0}ep ★{it.get('score') or 0}{rew_s}]"
+        )
+
+    # 5. Generic non-JSON fallback
+    return " ".join(f"{k}={v}" for k, v in it.items() if v is not None)
 
 
 def render_lists_text(data: dict[str, Any]) -> str:
@@ -198,10 +309,22 @@ def render_lists_text(data: dict[str, Any]) -> str:
             if not block["total"]:
                 continue
             lines.append(f"\n== {cat} ({block['returned']}/{block['total']}) ==")
-            lines.extend(f"  {row}" for row in block["items"])
+            for row in block["items"]:
+                lines.append(
+                    f"  {row if isinstance(row, str) else _fmt_list_item(row, source='merged')}"
+                )
         return "\n".join(lines)
-    for it in data.get("items") or []:
-        lines.append(it if isinstance(it, str) else json.dumps(it, ensure_ascii=False))
+
+    items = data.get("items") or []
+    src = data.get("source")
+    if items and (not summary or data.get("has_more")):
+        total = data.get("total", data.get("count", len(items)))
+        more = " (more)" if data.get("has_more") else ""
+        lines.append(f"[{src or 'list'}: {len(items)}/{total}{more}]")
+    if data.get("note"):
+        lines.append(f"Note: {data['note']}")
+    for it in items:
+        lines.append(it if isinstance(it, str) else f"  {_fmt_list_item(it, source=src)}")
     return "\n".join(lines) or "Empty list."
 
 
@@ -231,25 +354,31 @@ def render_subs_audit_text(data: dict[str, Any]) -> str:
     if ref:
         lines.append(
             f"Ref: tr:{ref['translation_id']} {ref.get('lang')} {ref.get('quality_type')} "
-            f"({ref.get('authors')}, {ref.get('dialogue_lines')} lines)"
+            f"({ref.get('authors') or '-'}, {ref.get('dialogue_lines')} lines)"
         )
     for tr in data.get("tracks") or []:
         if tr.get("status") != "ok":
             lines.append(
                 f"  tr:{tr['translation_id']} {tr.get('quality_type')}/{tr.get('height')}p "
-                f"{tr.get('authors')} [UNAVAILABLE: {tr.get('error')}]"
+                f"{tr.get('authors') or '-'} [UNAVAILABLE: {tr.get('error')}]"
             )
             continue
         dup = (
             f" dup={tr['duplicate_of']}({tr['similarity_pct']}%)" if tr.get("duplicate_of") else ""
         )
+        off_val = tr.get("offset_s")
+        off_s = f" off={float(off_val):+.1f}s" if off_val else ""
         gaps = f" gaps={len(tr.get('large_gaps') or [])}(max {tr.get('max_gap_s')}s)"
         ads = f" ads={tr.get('ad_hits')}" if tr.get("ad_hits") else ""
         lines.append(
             f"  tr:{tr['translation_id']} {tr.get('quality_type')}/{tr.get('height')}p "
-            f"{tr.get('authors')} | dlg={tr.get('dialogue_lines')} signs={tr.get('sign_lines')} "
-            f"styles={tr.get('styles_count')} end={tr.get('last_ts')}{gaps}{ads}{dup}"
+            f"{tr.get('authors') or '-'} | dlg={tr.get('dialogue_lines')} "
+            f"signs={tr.get('sign_lines')} styles={tr.get('styles_count')} "
+            f"end={tr.get('last_ts') or '-'}{off_s}{gaps}{ads}{dup}"
         )
+        ad_samples = tr.get("ad_samples") or []
+        if ad_samples:
+            lines.append(f"    ad: {ad_samples[0]}")
     samples = data.get("samples") or []
     if samples:
         lines.append("Samples:")
@@ -677,6 +806,37 @@ def render_index_refresh_text(data: dict[str, Any]) -> str:
     else:
         fr_s = str(fr.get("total_rows", 0))
     return f"Index refreshed: catalog={cat_total} (+{cat_upserted} upserted) fribb={fr_s}"
+
+
+def render_moment_text(data: dict[str, Any]) -> str:
+    mid = data.get("moment_id")
+    title = data.get("title") or data.get("full_title") or "?"
+    ctx_parts: list[str] = []
+    if data.get("series_id") is not None:
+        ctx_parts.append(f"s:{data['series_id']}")
+    if data.get("episode_number") is not None:
+        ctx_parts.append(f"ep{data['episode_number']}")
+    if data.get("anilist_id") is not None:
+        ctx_parts.append(f"al:{data['anilist_id']}")
+    if data.get("series_title"):
+        ctx_parts.append(str(data["series_title"]))
+    ctx_s = f" ({' '.join(ctx_parts)})" if ctx_parts else ""
+    lines = [f"moment:{mid} | {title}{ctx_s}"]
+    meta_parts: list[str] = []
+    if data.get("author"):
+        meta_parts.append(f"by={data['author']}")
+    heights = data.get("available_heights") or data.get("download_heights")
+    if heights:
+        meta_parts.append(f"heights={heights}")
+    if data.get("upload_date"):
+        meta_parts.append(f"uploaded={data['upload_date']}")
+    if meta_parts:
+        lines.append("  " + " ".join(meta_parts))
+    if data.get("page_url"):
+        lines.append(f"  page: {data['page_url']}")
+    if data.get("thumbnail_url"):
+        lines.append(f"  thumb: {data['thumbnail_url']}")
+    return "\n".join(lines)
 
 
 def render_skill_text(data: dict[str, Any]) -> str:

@@ -41,6 +41,7 @@ from anime365_cli.cli_output import (
     render_index_refresh_text,
     render_lists_text,
     render_media_capture_text,
+    render_moment_text,
     render_plan_text,
     render_play_text,
     render_prefs_text,
@@ -390,6 +391,33 @@ def cmd_show(
         text=text,
         pretty=pretty,
         text_renderer=render_show_text,
+    )
+
+
+@app.command("moment")
+def cmd_moment(
+    moment: Annotated[
+        str,
+        typer.Argument(
+            help="Anime365 moment ID or URL (e.g. https://smotret-anime.org/moments/248824)."
+        ),
+    ],
+    streams: Annotated[
+        Literal["none", "summary", "all"],
+        typer.Option(
+            "--streams",
+            help="Stream output: 'summary' heights only (default), 'none', or 'all' (signed URLs).",
+        ),
+    ] = "summary",
+    text: TextOpt = False,
+    pretty: PrettyOpt = False,
+) -> None:
+    """Resolve an Anime365 /moments/<id> URL into series, episode, and stream metadata."""
+    _run_service(
+        lambda svc: svc.get_moment(moment, include_streams=streams),
+        text=text,
+        pretty=pretty,
+        text_renderer=render_moment_text,
     )
 
 
@@ -1645,7 +1673,7 @@ def cmd_prefs_set(
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
-    """Save preferred studio, quality, or resolution for a scope (or episode range)."""
+    """Save preferred studio/quality/height for a scope (replaces row; omitted flags clear)."""
     _run_service(
         lambda svc: svc.manage_studio_preferences(
             action="set",
@@ -2316,6 +2344,27 @@ def cmd_daemon(
         raise typer.Exit(code=0) from None
 
 
+def _tail_lines(path: Path, *, limit: int = 5, chunk_bytes: int = 8192) -> list[str]:
+    """Return up to the last `limit` non-empty lines from a log file by seeking from EOF."""
+    if limit <= 0 or not path.is_file():
+        return []
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            buf = b""
+            lines: list[str] = []
+            while pos > 0 and len(lines) <= limit:
+                read_size = min(chunk_bytes, pos)
+                pos -= read_size
+                fh.seek(pos)
+                buf = fh.read(read_size) + buf
+                lines = [ln for ln in buf.decode("utf-8", errors="replace").splitlines() if ln]
+            return lines[-limit:]
+    except OSError:
+        return []
+
+
 @app.command("launchd")
 def cmd_launchd(
     action: Annotated[
@@ -2335,10 +2384,18 @@ def cmd_launchd(
         raise typer.Exit(code=EXIT_USAGE)
 
     if action == "status":
+        from anime365_cli.config import Settings
+
         exists = LAUNCHD_PLIST_PATH.exists()
         print(f"Plist: {LAUNCHD_PLIST_PATH} ({'installed' if exists else 'not installed'})")
         res = subprocess.run(["launchctl", "list", LAUNCHD_LABEL], capture_output=True, text=True)
         print(res.stdout.strip() or res.stderr.strip())
+        log_path = Settings().daemon_log_path
+        recent = _tail_lines(log_path, limit=5)
+        if recent:
+            print(f"Recent log ({log_path}, last {len(recent)}):")
+            for ln in recent:
+                print(f"  {ln}")
         return
 
     if action == "uninstall":

@@ -9,10 +9,13 @@
 
 from __future__ import annotations
 
+import html as html_mod
+import json
 import math
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from anime365 import AsyncAnime365
@@ -309,6 +312,203 @@ class WatchedResult(_ApiModel):
     translation_id: int = Field(alias="translationId")
     episode_id: int = Field(alias="episodeId")
     user_rate: AnimeListEntry = Field(alias="userRate")
+
+
+_MOMENT_URL_RE = re.compile(
+    r"/moments/(?:(?:embed|download|thumbnail)/)?(\d+)(?:[/?#.]|$)", re.IGNORECASE
+)
+_MOMENT_VIEW_DIV_RE = re.compile(r'<div\b[^>]*class="[^"]*\bm-moment-view\b', re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def parse_moment_id(raw: str) -> tuple[int, str | None]:
+    """Parse a positive moment ID or Anime365 /moments/<id> URL into (moment_id, origin?)."""
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("Moment ID or URL must not be empty.")
+    if s.isdigit():
+        mid = int(s)
+        if mid <= 0:
+            raise ValueError(f"Moment ID must be positive: {raw!r}")
+        return mid, None
+    parsed = urlparse(s)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        m = _MOMENT_URL_RE.search(parsed.path)
+        if m:
+            mid = int(m.group(1))
+            if mid > 0:
+                return mid, f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    m = _MOMENT_URL_RE.search(s)
+    if m:
+        mid = int(m.group(1))
+        if mid > 0:
+            return mid, None
+    raise ValueError(
+        f"Unrecognized Anime365 moment ID or URL: {raw!r} "
+        "(expected numeric ID or https://smotret-anime.*/moments/<id>)."
+    )
+
+
+def _strip_html(raw: str) -> str:
+    return _WS_RE.sub(" ", html_mod.unescape(_HTML_TAG_RE.sub(" ", raw))).strip()
+
+
+def parse_moment_html(
+    page_html: str,
+    embed_html: str | None = None,
+    *,
+    moment_id: int,
+    site_url: str,
+) -> dict[str, Any]:
+    """Parse Anime365 moment page + optional embed HTML into structured metadata."""
+    site = site_url.rstrip("/")
+    body = page_html.split("<body", 1)[-1]
+    mv_start = _MOMENT_VIEW_DIV_RE.search(body)
+    if mv_start is None:
+        raise ValueError(f"Moment {moment_id} view container not found in HTML.")
+    mv_tail = body[mv_start.start() :]
+    end_cut = re.search(
+        r'<div\b[^>]*class="[^"]*\b(?:m-block-title|m-moments-list)\b',
+        mv_tail,
+        re.IGNORECASE,
+    )
+    view_block = mv_tail[: end_cut.start()] if end_cut else mv_tail[:12_000]
+
+    meta_name_m = re.search(
+        r'<meta\b[^>]*itemprop="name"[^>]*content="([^"]+)"', view_block, re.IGNORECASE
+    )
+    full_title = html_mod.unescape(meta_name_m.group(1)).strip() if meta_name_m else None
+
+    upload_m = re.search(
+        r'<meta\b[^>]*itemprop="uploadDate"[^>]*content="([^"]+)"', view_block, re.IGNORECASE
+    )
+    upload_date = html_mod.unescape(upload_m.group(1)).strip() if upload_m else None
+
+    title: str | None = None
+    h2_m = re.search(r"<h2\b[^>]*>(.*?)</h2>", view_block, re.S | re.IGNORECASE)
+    if h2_m:
+        h2_text = _strip_html(h2_m.group(1))
+        if "»" in h2_text:
+            cand = h2_text.rsplit("»", 1)[-1].strip()
+            if cand:
+                title = cand
+        elif h2_text:
+            title = h2_text
+
+    series_id: int | None = None
+    series_title: str | None = None
+    episode_id: int | None = None
+    episode_number: int | None = None
+
+    h3_m = re.search(r"<h3\b[^>]*>(.*?)</h3>", view_block, re.S | re.IGNORECASE)
+    if h3_m:
+        h3_html = h3_m.group(1)
+        ep_link = re.search(
+            r'<a\b[^>]*href="(/catalog/[^"]*?-(\d+)/([^"/]+)-(\d+))"[^>]*>(.*?)</a>',
+            h3_html,
+            re.S | re.IGNORECASE,
+        )
+        if ep_link:
+            series_id = int(ep_link.group(2))
+            ep_slug = ep_link.group(3)
+            episode_id = int(ep_link.group(4))
+            ep_text = _strip_html(ep_link.group(5))
+            num_m = re.search(r"(?<![.\d])(\d+)(?![.\d])", ep_text) or re.match(
+                r"(\d+)(?![.\d])", ep_slug
+            )
+            if num_m:
+                ep_val = int(num_m.group(1))
+                if ep_val > 0:
+                    episode_number = ep_val
+
+        series_link = re.search(
+            r'<a\b[^>]*href="/catalog/[^"/]*?-(\d+)"[^>]*>(.*?)</a>',
+            h3_html,
+            re.S | re.IGNORECASE,
+        )
+        if series_link:
+            if series_id is None:
+                series_id = int(series_link.group(1))
+            st_text = _strip_html(series_link.group(2))
+            if st_text:
+                series_title = st_text
+
+    author_m = re.search(
+        r'class="[^"]*\bm-moment-author-name\b[^"]*"[^>]*>(.*?)</span>',
+        view_block,
+        re.S | re.IGNORECASE,
+    )
+    author = _strip_html(author_m.group(1)) if author_m else None
+
+    dl_heights = sorted(
+        {
+            int(h)
+            for h in re.findall(
+                rf"/moments/download/{moment_id}\?[^\"']*height=(\d+)",
+                view_block,
+                re.IGNORECASE,
+            )
+            if int(h) > 0
+        },
+        reverse=True,
+    )
+
+    video_width: int | None = None
+    video_height: int | None = None
+    streams: list[dict[str, Any]] = []
+    if embed_html:
+        vid_m = re.search(r"<video\b[^>]*>", embed_html, re.S | re.IGNORECASE)
+        if vid_m:
+            attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', vid_m.group(0)))
+            if not full_title and attrs.get("data-title"):
+                full_title = html_mod.unescape(attrs["data-title"]).strip()
+            if attrs.get("data-video-width", "").isdigit():
+                video_width = int(attrs["data-video-width"])
+            if attrs.get("data-video-height", "").isdigit():
+                video_height = int(attrs["data-video-height"])
+            raw_sources = attrs.get("data-sources")
+            if raw_sources:
+                try:
+                    parsed_sources = json.loads(html_mod.unescape(raw_sources))
+                    if isinstance(parsed_sources, list):
+                        for src in parsed_sources:
+                            if not isinstance(src, dict):
+                                continue
+                            raw_urls = src.get("urls")
+                            if not isinstance(raw_urls, list):
+                                continue
+                            try:
+                                h_val = int(src.get("height") or 0)
+                            except (ValueError, TypeError):
+                                continue
+                            urls = [str(u) for u in raw_urls if u]
+                            if h_val > 0 and urls:
+                                streams.append({"height": h_val, "urls": urls})
+                        streams.sort(key=lambda s: int(s["height"]), reverse=True)
+                except ValueError:
+                    pass
+
+    available_heights = sorted({int(s["height"]) for s in streams}, reverse=True) or dl_heights
+    return {
+        "moment_id": moment_id,
+        "title": title or full_title,
+        "full_title": full_title,
+        "series_id": series_id,
+        "series_title": series_title,
+        "episode_id": episode_id,
+        "episode_number": episode_number,
+        "author": author,
+        "upload_date": upload_date,
+        "page_url": f"{site}/moments/{moment_id}",
+        "embed_url": f"{site}/moments/embed/{moment_id}",
+        "thumbnail_url": f"{site}/moments/thumbnail/{moment_id}.320x180.jpg",
+        "video_width": video_width,
+        "video_height": video_height,
+        "download_heights": dl_heights,
+        "available_heights": available_heights,
+        "streams": streams,
+    }
 
 
 def parse_main_episode_int(episode: Episode) -> int | None:
@@ -769,6 +969,77 @@ class Anime365Client:
         raise Anime365NetworkError(
             f"Failed downloading {fmt} for translation {translation_id}: {last_err}"
         )
+
+    async def get_moment(
+        self,
+        moment_id: int,
+        *,
+        preferred_origin: str | None = None,
+        fetch_embed: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch public Anime365 moment page (+ optional embed) across configured mirrors."""
+        sites: list[str] = []
+        for mirror in self._sdk._mirror_order():
+            site = (mirror[:-4] if mirror.endswith("/api") else mirror).rstrip("/")
+            if site not in sites:
+                sites.append(site)
+        if preferred_origin:
+            pref = preferred_origin.rstrip("/")
+            if pref in sites:
+                sites = [pref, *(s for s in sites if s != pref)]
+
+        last_err: Exception | None = None
+        for site in sites:
+            page_url = f"{site}/moments/{moment_id}"
+            try:
+                resp = await self._http.get(
+                    page_url,
+                    headers={"User-Agent": self.settings.user_agent},
+                    follow_redirects=True,
+                )
+                if resp.status_code == 404:
+                    raise Anime365Error(404, f"Moment {moment_id} not found.")
+                if resp.status_code != 200:
+                    last_err = Anime365NetworkError(f"{site} returned HTTP {resp.status_code}")
+                    continue
+                final_url = str(resp.url)
+                if "/users/login" in final_url:
+                    last_err = Anime365NetworkError(f"{site} redirected moment page to login")
+                    continue
+                page_html = resp.text
+                body = page_html.split("<body", 1)[-1]
+                if _MOMENT_VIEW_DIV_RE.search(body) is None:
+                    last_err = Anime365NetworkError(f"{site} did not serve a moment view page")
+                    continue
+
+                embed_html: str | None = None
+                if fetch_embed:
+                    try:
+                        emb_resp = await self._http.get(
+                            f"{site}/moments/embed/{moment_id}",
+                            headers={
+                                "User-Agent": self.settings.user_agent,
+                                "Referer": page_url,
+                            },
+                            follow_redirects=True,
+                        )
+                        if emb_resp.status_code == 200 and "/users/login" not in str(emb_resp.url):
+                            embed_html = emb_resp.text
+                    except httpx.HTTPError:
+                        embed_html = None
+
+                return parse_moment_html(
+                    page_html,
+                    embed_html,
+                    moment_id=moment_id,
+                    site_url=site,
+                )
+            except Anime365Error:
+                raise
+            except httpx.HTTPError as exc:
+                last_err = exc
+                continue
+        raise Anime365NetworkError(f"Failed fetching moment {moment_id}: {last_err}")
 
     # ----- Late-2026 Personal List REST API (/api/me/*) -----
 

@@ -71,6 +71,6 @@ lock-check:
 # Run full offline check suite (matches CI)
 check: lock-check fmt-check lint typecheck test build-check
 
-# Install local git pre-push hook running `just check`
+# Install tracked git pre-push hook (.githooks/pre-push) running `just check`
 install-hooks:
-    hook="$(git rev-parse --git-path hooks/pre-push)" && printf '#!/bin/sh\nset -e\njust check\n' > "$hook" && chmod +x "$hook" && echo "Installed $hook"
+    chmod +x .githooks/pre-push && git config core.hooksPath .githooks && echo "Configured git core.hooksPath=.githooks"

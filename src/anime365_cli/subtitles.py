@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import importlib
 import math
 import re
@@ -38,10 +39,21 @@ from anime365_cli.db import Store
 ANISKIP_BASE = "https://api.aniskip.com/v2/skip-times"
 
 SIGN_STYLE_RE = re.compile(
-    r"(?:^|[\W_])(sign|signs|op|ed|opening|ending|karaoke|romaji|title|titles|note|notes|"
-    r"credit|credits|logo|lyric|lyrics|screen|insert|eyecatch|next|preview|staff|song)(?:$|[\W_])",
+    r"(?:^|[\W_])(?:"
+    r"sign|signs|op|ed|opening|ending|karaoke|romaji|title|titles|note|notes|"
+    r"credit|credits|logo|lyric|lyrics|screen|insert|eyecatch|next|preview|staff|song|"
+    r"надпис\w*|опенинг\w*|эндинг\w*|караоке|песн\w*|титр\w*|заголов\w*|"
+    r"назван\w*|кредит\w*|лого\w*|превью|анонс\w*|вставк\w*|примечан\w*"
+    r")(?:$|[\W_\d])",
     re.IGNORECASE,
 )
+CAMEL_SIGN_STYLE_RE = re.compile(
+    r"(?:^|[\W_])(?:Signs?|Title|Titles|Credit|Credits|Lyrics?|Karaoke|Opening|Ending|"
+    r"Logo|Song|Insert|Screen|Eyecatch)(?=[A-Z]|$|[\W_\d])"
+    r"|(?<=[a-zа-яё])(?:Signs?|Title|Titles|Credit|Credits|Lyrics?|Karaoke|Opening|Ending|"
+    r"Logo|Song|Insert|Screen|Eyecatch)(?:$|[\W_\d])"
+)
+POS_MOVE_RE = re.compile(r"\\(?:pos|move)\s*\(")
 VECTOR_DRAW_RE = re.compile(r"\\p[1-9]\b")
 WHITESPACE_RE = re.compile(r"\s+")
 JA_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+[\u3040-\u309f]*|[\u30a0-\u30ff]{2,}")
@@ -212,6 +224,14 @@ def _load_ssa_file(raw_text: str, *, fmt: str | None = None) -> pysubs2.SSAFile:
         raise
 
 
+def _is_sign_style(style: str) -> bool:
+    return bool(style and (SIGN_STYLE_RE.search(style) or CAMEL_SIGN_STYLE_RE.search(style)))
+
+
+def _is_sign_event(style: str, raw_text: str) -> bool:
+    return _is_sign_style(style) or bool(POS_MOVE_RE.search(raw_text))
+
+
 def parse_and_clean_subtitles(
     raw_text: str,
     *,
@@ -226,10 +246,11 @@ def parse_and_clean_subtitles(
     for ev in subs.events:
         if ev.is_comment:
             continue
-        if VECTOR_DRAW_RE.search(ev.text or ""):
+        ev_text = ev.text or ""
+        if VECTOR_DRAW_RE.search(ev_text):
             continue
         style = (ev.style or "").strip()
-        if not include_signs and style and SIGN_STYLE_RE.search(style):
+        if not include_signs and _is_sign_event(style, ev_text):
             continue
         plain = WHITESPACE_RE.sub(" ", ev.plaintext.replace("\\N", " ").replace("\\n", " ")).strip()
         if not plain:
@@ -283,13 +304,14 @@ def analyze_raw_subtitle_metrics(
         style = (ev.style or "").strip()
         if style:
             styles_used.add(style)
-        if VECTOR_DRAW_RE.search(ev.text or ""):
+        ev_text = ev.text or ""
+        if VECTOR_DRAW_RE.search(ev_text):
             sign_lines_count += 1
             continue
         plain = WHITESPACE_RE.sub(" ", ev.plaintext.replace("\\N", " ").replace("\\n", " ")).strip()
         if not plain:
             continue
-        is_sign = bool(style and SIGN_STYLE_RE.search(style))
+        is_sign = _is_sign_event(style, ev_text)
         ad_candidates.append((start_ms, is_sign, plain))
         if is_sign:
             sign_lines_count += 1
@@ -406,6 +428,66 @@ def _detect_duplicate_tracks(
     return track_rows, track_lines_by_tid, duplicate_target_by_tid
 
 
+def _estimate_track_offset_ms(
+    anchor_lines: list[dict[str, Any]],
+    track_lines: list[dict[str, Any]],
+    *,
+    max_shift_ms: int = 30_000,
+    bin_ms: int = 500,
+) -> int:
+    """Estimate constant track-vs-anchor timing shift via binned speech-onset cross-correlation."""
+    if len(anchor_lines) < 5 or len(track_lines) < 5 or anchor_lines is track_lines:
+        return 0
+    ref_starts = [int(r["start_ms"]) for r in anchor_lines]
+    tr_starts = [int(t["start_ms"]) for t in track_lines]
+    bins: Counter[int] = Counter()
+    j_lo = 0
+    n_tr = len(tr_starts)
+    for r_ms in ref_starts:
+        while j_lo < n_tr and tr_starts[j_lo] < r_ms - max_shift_ms:
+            j_lo += 1
+        j = j_lo
+        while j < n_tr and tr_starts[j] <= r_ms + max_shift_ms:
+            b = round((tr_starts[j] - r_ms) / bin_ms)
+            bins[b] += 1
+            j += 1
+    if not bins:
+        return 0
+
+    def _score(b: int) -> int:
+        return bins[b - 1] + bins[b] + bins[b + 1]
+
+    zero_score = _score(0)
+    best_b = max(bins.keys(), key=_score)
+    best_score = _score(best_b)
+    if abs(best_b * bin_ms) < 1500:
+        return 0
+    min_needed = min(len(ref_starts), len(tr_starts), 5)
+    if best_score < max(min_needed, int(zero_score * 1.4), zero_score + 4):
+        return 0
+
+    center = best_b * bin_ms
+    diffs: list[int] = []
+    j_lo = 0
+    for r_ms in ref_starts:
+        target = r_ms + center
+        while j_lo < n_tr and tr_starts[j_lo] < target - 1500:
+            j_lo += 1
+        j = j_lo
+        best_d: int | None = None
+        while j < n_tr and tr_starts[j] <= target + 1500:
+            d = tr_starts[j] - r_ms
+            if best_d is None or abs(d - center) < abs(best_d - center):
+                best_d = d
+            j += 1
+        if best_d is not None:
+            diffs.append(best_d)
+    if not diffs:
+        return 0
+    diffs.sort()
+    return diffs[len(diffs) // 2]
+
+
 def _build_aligned_samples(
     track_rows: list[dict[str, Any]],
     track_lines_by_tid: dict[int, list[dict[str, Any]]],
@@ -414,8 +496,20 @@ def _build_aligned_samples(
     ref_lines: list[dict[str, Any]],
     samples: int,
 ) -> list[dict[str, Any]]:
-    """Extract evenly spaced timestamp-aligned dialogue samples across audited tracks."""
+    """Extract evenly spaced offset-compensated dialogue samples across audited tracks."""
     anchor_source = ref_lines or max(track_lines_by_tid.values(), key=len, default=[])
+
+    # Always compute per-track timing shift vs anchor so track metrics report offset_s.
+    offsets_by_tid: dict[int, int] = {}
+    for row in track_rows:
+        if row["status"] != "ok":
+            continue
+        tid = int(row["translation_id"])
+        lines = track_lines_by_tid.get(tid, [])
+        off_ms = _estimate_track_offset_ms(anchor_source, lines) if anchor_source else 0
+        offsets_by_tid[tid] = off_ms
+        row["offset_s"] = round(off_ms / 1000.0, 1)
+
     if samples <= 0 or not anchor_source:
         return []
 
@@ -451,7 +545,8 @@ def _build_aligned_samples(
             if tid in duplicate_target_by_tid:
                 per_track[str(tid)] = f"={duplicate_target_by_tid[tid]}"
             else:
-                per_track[str(tid)] = _line_at(track_lines_by_tid.get(tid, []), t_ms)
+                off_ms = offsets_by_tid.get(tid, 0)
+                per_track[str(tid)] = _line_at(track_lines_by_tid.get(tid, []), t_ms + off_ms)
         sample_entry: dict[str, Any] = {"ts": format_ms(t_ms), "tracks": per_track}
         if ref_lines:
             sample_entry["ref"] = str(anchor["text"])
@@ -1091,13 +1186,24 @@ class SubtitleEngine:
             )
             if ref_hit is not None:
                 ref_tr, ref_doc, ref_lines = ref_hit
+                ref_raw_str = ref_doc.get("raw_path")
+                if ref_raw_str:
+                    ref_raw_file = Path(str(ref_raw_str))
+                    if ref_raw_file.is_file():
+                        ref_fmt = ref_raw_file.suffix.lstrip(".") or None
+                        with contextlib.suppress(Exception):
+                            ref_lines, _ = parse_and_clean_subtitles(
+                                ref_raw_file.read_text(encoding="utf-8", errors="replace"),
+                                include_signs=False,
+                                fmt=ref_fmt,
+                            )
                 ref_meta = {
                     "translation_id": int(ref_tr.id),
                     "lang": ref_tr.type,
                     "quality_type": ref_tr.quality_type,
                     "authors": ref_tr.authors_summary,
                     "dialogue_lines": len(ref_lines),
-                    "raw_path": ref_doc.get("raw_path"),
+                    "raw_path": ref_raw_str,
                 }
 
         aligned_samples = _build_aligned_samples(

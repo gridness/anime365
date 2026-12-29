@@ -18,7 +18,11 @@ from pydantic import ValidationError as PydanticValidationError
 
 from anime365_cli import __version__
 from anime365_cli.anilist_client import AniListError
-from anime365_cli.anime365_client import PersonalListReadStatus, parse_main_episode_int
+from anime365_cli.anime365_client import (
+    PersonalListReadStatus,
+    parse_main_episode_int,
+    parse_moment_id,
+)
 from anime365_cli.cli_output import format_quotes_compact
 from anime365_cli.config import inspect_jwt_expiry
 from anime365_cli.db import SchemaVersionError, normalize_studio_scope, parse_studio_scope
@@ -1653,6 +1657,62 @@ class Anime365Service:
             lowest=lowest,
             allow_multipart=allow_multipart,
         )
+
+    async def get_moment(
+        self,
+        moment: str,
+        *,
+        include_streams: Literal["none", "summary", "all"] = "summary",
+    ) -> dict[str, Any]:
+        """Resolve an Anime365 moment ID or URL to series, episode, and optional streams."""
+        try:
+            moment_id, preferred_origin = parse_moment_id(moment)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        await self.app.ensure_ready()
+        raw = await self.app.a365.get_moment(
+            moment_id,
+            preferred_origin=preferred_origin,
+            fetch_embed=(include_streams != "none"),
+        )
+        sid = raw.get("series_id")
+        anilist_id: int | None = None
+        mal_id: int | None = None
+        if sid is not None:
+            idx_row = await self.app.store.lookup_series_by_id(int(sid))
+            if idx_row:
+                anilist_id = idx_row.get("anilist_id")
+                mal_id = idx_row.get("mal_id")
+            if anilist_id is None and mal_id is not None:
+                fribb_row = await self.app.store.lookup_fribb_by_mal(int(mal_id))
+                if fribb_row:
+                    anilist_id = fribb_row.get("anilist_id")
+
+        out: dict[str, Any] = {
+            "moment_id": raw["moment_id"],
+            "title": raw.get("title"),
+            "full_title": raw.get("full_title"),
+            "series_id": sid,
+            "anilist_id": anilist_id,
+            "mal_id": mal_id,
+            "series_title": raw.get("series_title"),
+            "episode_id": raw.get("episode_id"),
+            "episode_number": raw.get("episode_number"),
+            "author": raw.get("author"),
+            "upload_date": raw.get("upload_date"),
+            "page_url": raw.get("page_url"),
+            "embed_url": raw.get("embed_url"),
+            "thumbnail_url": raw.get("thumbnail_url"),
+            "video_width": raw.get("video_width"),
+            "video_height": raw.get("video_height"),
+            "download_heights": raw.get("download_heights") or [],
+        }
+        if include_streams == "summary":
+            out["available_heights"] = raw.get("available_heights") or []
+        elif include_streams == "all":
+            out["available_heights"] = raw.get("available_heights") or []
+            out["streams"] = raw.get("streams") or []
+        return out
 
     async def extract_audio_clip(
         self,
