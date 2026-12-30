@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.10](https://github.com/gridness/anime365/compare/v0.2.9...v0.2.10) (2026-12-30)
+
+
+### Features
+
+* **sync,cli,skill:** step AniList progress jumps sequentially for feed ranges ([846dd41](https://github.com/gridness/anime365/commit/846dd414dae44319ed40321ad505be301ecb1056))
+
 ## [0.2.9](https://github.com/gridness/anime365/compare/v0.2.8...v0.2.9) (2026-12-29)
 
 
