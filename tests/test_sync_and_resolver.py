@@ -23,7 +23,7 @@ from anime365_cli.anime365_client import (
 )
 from anime365_cli.db import Store
 from anime365_cli.resolver import IdResolver
-from anime365_cli.sync_engine import SyncEngine
+from anime365_cli.sync_engine import SyncEngine, plan_anilist_progress_steps
 
 
 class FakeAniList:
@@ -1239,5 +1239,260 @@ async def test_sync_higher_progress_repeating_conflicts_and_converges(tmp_path: 
         assert second["summary"]["unchanged"] == 2
         assert second["summary"]["conflicts"] == 2
         assert not al.saved_calls and not a365.upsert_calls
+    finally:
+        await store.close()
+
+
+def test_plan_anilist_progress_steps_covers_jumps_completions_rewatches_and_guards() -> None:
+    # No progress, regression, unchanged, or +1 -> no intermediate steps.
+    assert (
+        plan_anilist_progress_steps(
+            prev_progress=8, prev_status="CURRENT", target_progress=None, target_status="CURRENT"
+        )
+        == []
+    )
+    assert (
+        plan_anilist_progress_steps(
+            prev_progress=8, prev_status="CURRENT", target_progress=9, target_status="CURRENT"
+        )
+        == []
+    )
+    assert (
+        plan_anilist_progress_steps(
+            prev_progress=8, prev_status="CURRENT", target_progress=5, target_status="CURRENT"
+        )
+        == []
+    )
+    assert (
+        plan_anilist_progress_steps(
+            prev_progress=0, prev_status=None, target_progress=1, target_status="CURRENT"
+        )
+        == []
+    )
+
+    # Standard watching jumps (small +2, medium +3, huge +52) -> O(1) start step [prev + 1].
+    assert plan_anilist_progress_steps(
+        prev_progress=8, prev_status="CURRENT", target_progress=10, target_status="CURRENT"
+    ) == [(9, "CURRENT")]
+    assert plan_anilist_progress_steps(
+        prev_progress=3, prev_status="CURRENT", target_progress=6, target_status=None
+    ) == [(4, None)]
+    assert plan_anilist_progress_steps(
+        prev_progress=1036, prev_status="CURRENT", target_progress=1088, target_status="CURRENT"
+    ) == [(1037, "CURRENT")]
+    assert plan_anilist_progress_steps(
+        prev_progress=0, prev_status="PLANNING", target_progress=3, target_status=None
+    ) == [(1, "CURRENT")]
+
+    # Completing from prev > 0 closes watched range at penultimate ep before `completed` post.
+    assert plan_anilist_progress_steps(
+        prev_progress=8,
+        prev_status="CURRENT",
+        target_progress=12,
+        target_status="COMPLETED",
+        total_episodes=12,
+    ) == [(9, "CURRENT"), (11, "CURRENT")]
+    assert plan_anilist_progress_steps(
+        prev_progress=10,
+        prev_status="CURRENT",
+        target_progress=12,
+        target_status=None,
+        total_episodes=12,
+    ) == [(11, None)]
+    # Overshoot above total_episodes clamps penultimate step safely below completion threshold.
+    assert plan_anilist_progress_steps(
+        prev_progress=8,
+        prev_status="CURRENT",
+        target_progress=15,
+        target_status=None,
+        total_episodes=12,
+    ) == [(9, None), (11, None)]
+    assert (
+        plan_anilist_progress_steps(
+            prev_progress=11,
+            prev_status="CURRENT",
+            target_progress=15,
+            target_status=None,
+            total_episodes=12,
+        )
+        == []
+    )
+
+    # Adding a show from 0 directly as COMPLETED/PAUSED/DROPPED or PLANNING skips watched steps.
+    for st in ("COMPLETED", "PAUSED", "DROPPED", "PLANNING"):
+        assert (
+            plan_anilist_progress_steps(
+                prev_progress=0, prev_status=None, target_progress=12, target_status=st
+            )
+            == []
+        )
+
+    # Pausing or dropping after an active jump records the watched range first.
+    assert plan_anilist_progress_steps(
+        prev_progress=5, prev_status="CURRENT", target_progress=8, target_status="PAUSED"
+    ) == [(6, "CURRENT"), (8, "CURRENT")]
+    assert plan_anilist_progress_steps(
+        prev_progress=5, prev_status="REPEATING", target_progress=8, target_status="DROPPED"
+    ) == [(6, "REPEATING"), (8, "REPEATING")]
+
+    # Starting a rewatch from COMPLETED resets baseline to 0 so 1..target steps cleanly.
+    assert plan_anilist_progress_steps(
+        prev_progress=12,
+        prev_status="COMPLETED",
+        target_progress=4,
+        target_status="REPEATING",
+        total_episodes=12,
+    ) == [(1, "REPEATING")]
+
+    # Never transiently demote COMPLETED or revive PAUSED/DROPPED entries.
+    for st in (None, "COMPLETED", "PAUSED", "DROPPED"):
+        assert (
+            plan_anilist_progress_steps(
+                prev_progress=12, prev_status="COMPLETED", target_progress=15, target_status=st
+            )
+            == []
+        )
+    for prev_st in ("PAUSED", "DROPPED"):
+        for target_st in (None, "PAUSED", "DROPPED"):
+            assert (
+                plan_anilist_progress_steps(
+                    prev_progress=4, prev_status=prev_st, target_progress=8, target_status=target_st
+                )
+                == []
+            )
+
+    # Explicitly switching REPEATING -> CURRENT across a jump uses CURRENT on the intermediate step.
+    assert plan_anilist_progress_steps(
+        prev_progress=2, prev_status="REPEATING", target_progress=5, target_status="CURRENT"
+    ) == [(3, "CURRENT")]
+
+
+@pytest.mark.asyncio
+async def test_atomic_update_and_sync_step_anilist_progress_jumps(tmp_path: Path) -> None:
+    store = Store(tmp_path / "seq.db")
+    await store.open()
+    try:
+        await store.upsert_series_batch(
+            [
+                {"series_id": 8762, "anilist_id": 21, "mal_id": 21, "title_romaji": "ONE PIECE"},
+                {
+                    "series_id": 100,
+                    "anilist_id": 1001,
+                    "mal_id": 1001,
+                    "title_romaji": "Short Show",
+                },
+                {
+                    "series_id": 200,
+                    "anilist_id": 2002,
+                    "mal_id": 2002,
+                    "title_romaji": "Sync Jump",
+                },
+            ]
+        )
+
+        op = _make_al(21, 21, "CURRENT", 8, 0, "ONE PIECE")
+        op["media"]["episodes"] = None
+        short = _make_al(1001, 1001, "CURRENT", 8, 0, "Short Show")
+        short["media"]["episodes"] = 12
+        sync_jump = _make_al(2002, 2002, "CURRENT", 4, 0, "Sync Jump")
+        sync_jump["media"]["episodes"] = 24
+
+        al = FakeAniList([op, short, sync_jump])
+        a365 = FakeAnime365(
+            [
+                _make_a365(8762, "watching", 8, 0, "ONE PIECE"),
+                _make_a365(100, "watching", 8, 0, "Short Show"),
+                _make_a365(200, "watching", 7, 0, "Sync Jump"),
+            ]
+        )
+        await store.upsert_sync_baseline(
+            anilist_id=2002,
+            series_id=200,
+            base_al_status="CURRENT",
+            base_al_progress=4,
+            base_al_score_raw=0,
+            base_al_updated_at=1700000000,
+            base_a365_status="watching",
+            base_a365_episodes=4,
+            base_a365_score=0,
+            base_a365_updated_at="2026-12-25T10:00:00Z",
+        )
+        resolver = IdResolver(store, cast(Any, a365), cast(Any, al))
+        engine = SyncEngine(
+            store, cast(Any, a365), cast(Any, al), resolver, progress_step_delay=0.0
+        )
+
+        # 1. atomic_update jump 8 -> 10 sends [9, 10] to AniList, single 10 to Anime365.
+        r1 = await engine.atomic_update(anilist_id=21, progress=10, status="CURRENT")
+        assert r1["errors"] == {}
+        assert r1["anilist_progress_steps"] == [9, 10]
+        assert [(c["progress"], c["status"]) for c in al.saved_calls] == [
+            (9, "CURRENT"),
+            (10, "CURRENT"),
+        ]
+        assert [c["episodes"] for c in a365.upsert_calls] == [10]
+
+        # 2. atomic_update auto-completing jump 8 -> 12 on 12-ep show sends [9, 11, 12],
+        #    attaching score_raw and notes ONLY on the final call.
+        al.saved_calls.clear()
+        a365.upsert_calls.clear()
+        r2 = await engine.atomic_update(
+            anilist_id=1001, progress=12, score_raw=85, notes="Great finale"
+        )
+        assert r2["anilist_progress_steps"] == [9, 11, 12]
+        assert [(c["progress"], c.get("score_raw"), c.get("notes")) for c in al.saved_calls] == [
+            (9, None, None),
+            (11, None, None),
+            (12, 85, "Great finale"),
+        ]
+
+        # 3. --no-sequential disables stepping and sends a single AniList save.
+        al.saved_calls.clear()
+        r3 = await engine.atomic_update(
+            anilist_id=21, progress=15, status="CURRENT", sequential_progress=False
+        )
+        assert "anilist_progress_steps" not in r3
+        assert [c["progress"] for c in al.saved_calls] == [15]
+
+        # 4. +1 progress update makes a single AniList save (no redundant step).
+        al.saved_calls.clear()
+        r4 = await engine.atomic_update(anilist_id=21, progress=16, status="CURRENT")
+        assert "anilist_progress_steps" not in r4
+        assert [c["progress"] for c in al.saved_calls] == [16]
+
+        # 5. private=True skips intermediate steps; PLANNING skips lookup & stepping.
+        al.saved_calls.clear()
+        _, priv_steps = await engine._save_anilist_sequential(
+            21, status="CURRENT", progress=20, private=True, prev_progress=16, prev_status="CURRENT"
+        )
+        assert priv_steps == []
+        assert [(c["progress"], c.get("private")) for c in al.saved_calls] == [(20, True)]
+
+        al.saved_calls.clear()
+        get_calls = 0
+        orig_get = al.get_list_entry_for_media
+
+        async def _counting_get(media_id: int) -> dict[str, Any] | None:
+            nonlocal get_calls
+            get_calls += 1
+            return await orig_get(media_id)
+
+        al.get_list_entry_for_media = _counting_get  # type: ignore[method-assign]
+        r_plan = await engine.atomic_update(anilist_id=21, status="PLANNING", progress=5)
+        assert "anilist_progress_steps" not in r_plan
+        assert get_calls == 0
+        assert [c["progress"] for c in al.saved_calls] == [5]
+
+        # 6. sync dry-run previews planned progress_steps; live sync executes [5, 7].
+        al.saved_calls.clear()
+        preview = await engine.sync(dry_run=True, direction="a365_to_anilist")
+        jump_act = next(a for a in preview["actions"] if a["anilist_id"] == 2002)
+        assert jump_act["payload"]["progress_steps"] == [5, 7]
+        assert not al.saved_calls
+
+        applied = await engine.sync(dry_run=False, direction="a365_to_anilist")
+        assert any(a["anilist_id"] == 2002 for a in applied["actions"])
+        jump_calls = [c for c in al.saved_calls if c["media_id"] == 2002]
+        assert [c["progress"] for c in jump_calls] == [5, 7]
     finally:
         await store.close()

@@ -20,7 +20,7 @@ import pytest
 from typer.testing import CliRunner
 
 import anime365_cli.cli as cli_mod
-from anime365_cli.anilist_client import AniListClient, AniListError
+from anime365_cli.anilist_client import MEDIA_LIST_SINGLE_QUERY, AniListClient, AniListError
 from anime365_cli.config import Settings, default_data_dir
 from anime365_cli.db import search_quotes_sync
 
@@ -125,6 +125,12 @@ async def test_live_anilist_public_search_and_stats_graphql_valid(tmp_path: Path
         # Validate USER_STATS_QUERY schema against live AniList GraphQL (no enum/field error).
         try:
             await client.get_user_statistics(user_name="__anime365_cli_schema_probe_nonexistent__")
+        except AniListError as exc:
+            msg = str(exc).lower()
+            assert "cannot query field" not in msg and "expected type" not in msg
+        # Validate exact MEDIA_LIST_SINGLE_QUERY schema against live AniList GraphQL.
+        try:
+            await client.execute(MEDIA_LIST_SINGLE_QUERY, {"userId": 1, "mediaId": 21})
         except AniListError as exc:
             msg = str(exc).lower()
             assert "cannot query field" not in msg and "expected type" not in msg

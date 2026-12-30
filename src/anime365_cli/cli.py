@@ -870,6 +870,16 @@ def cmd_sync(
         bool,
         typer.Option("--refresh-index", help="Refresh local catalog index + Fribb map first."),
     ] = False,
+    sequential: Annotated[
+        bool,
+        typer.Option(
+            "--sequential/--no-sequential",
+            help=(
+                "Step AniList progress jumps (x..y) so feed shows 'watched episode x - y' "
+                "(default: --sequential)."
+            ),
+        ),
+    ] = True,
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
@@ -882,6 +892,7 @@ def cmd_sync(
             prune=prune,
             include_actions=actions,
             refresh_index=refresh_index,
+            sequential_progress=sequential,
         ),
         text=text,
         pretty=pretty,
@@ -953,6 +964,16 @@ def cmd_update(
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Preview resolved IDs and payload without mutating.")
     ] = False,
+    sequential: Annotated[
+        bool,
+        typer.Option(
+            "--sequential/--no-sequential",
+            help=(
+                "Step AniList progress jumps (x..y) so feed shows 'watched episode x - y' "
+                "(default: --sequential)."
+            ),
+        ),
+    ] = True,
     text: TextOpt = False,
     pretty: PrettyOpt = False,
 ) -> None:
@@ -1012,6 +1033,7 @@ def cmd_update(
                 delete=delete,
                 target=target,
                 dry_run=dry_run,
+                sequential_progress=sequential,
             ),
             text=text,
             pretty=pretty,
@@ -1035,6 +1057,7 @@ def cmd_update(
             delete=delete,
             target=target,
             dry_run=dry_run,
+            sequential_progress=sequential,
         ),
         text=text,
         pretty=pretty,

@@ -84,6 +84,28 @@ MEDIA_LIST_ENTRY_FIELDS = f"""
 """
 
 
+MEDIA_LIST_SINGLE_QUERY = """
+query($userId: Int, $mediaId: Int) {
+    MediaList(userId: $userId, mediaId: $mediaId) {
+        id
+        mediaId
+        status
+        progress
+        score(format: POINT_100)
+        repeat
+        priority
+        private
+        notes
+        customLists
+        updatedAt
+        media {
+            episodes
+        }
+    }
+}
+"""
+
+
 class AniListError(Exception):
     """Error raised by AniList GraphQL API or rate-limiter."""
 
@@ -448,26 +470,11 @@ class AniListClient:
     async def get_list_entry_for_media(self, media_id: int) -> dict[str, Any] | None:
         """Fetch authenticated user's single MediaList entry for media_id."""
         viewer = await self.get_viewer()
-        query = """
-        query($userId: Int, $mediaId: Int) {
-            MediaList(userId: $userId, mediaId: $mediaId) {
-                id
-                mediaId
-                status
-                progress
-                score(format: POINT_100)
-                repeat
-                priority
-                private
-                notes
-                customLists
-                updatedAt
-            }
-        }
-        """
         try:
             data = await self.execute(
-                query, {"userId": viewer["id"], "mediaId": media_id}, require_auth=True
+                MEDIA_LIST_SINGLE_QUERY,
+                {"userId": viewer["id"], "mediaId": media_id},
+                require_auth=True,
             )
             return data.get("MediaList")
         except AniListError as exc:

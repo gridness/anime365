@@ -149,10 +149,18 @@ def test_stream_url_sync_flags_and_notes_stdin(
         }
 
     captured_notes: list[str | None] = []
+    captured_seq: list[bool] = []
 
     async def fake_update(self: Any, **kw: Any) -> dict[str, Any]:
         captured_notes.append(kw.get("notes"))
-        return {"dry_run": kw.get("dry_run"), "notes": kw.get("notes")}
+        captured_seq.append(bool(kw.get("sequential_progress", True)))
+        return {
+            "dry_run": kw.get("dry_run"),
+            "notes": kw.get("notes"),
+            "resolved": {"anilist_id": 21, "series_id": 8762},
+            "anilist": {"status": "CURRENT", "progress": kw.get("progress") or 10},
+            "anilist_progress_steps": [9, 10] if kw.get("sequential_progress", True) else [],
+        }
 
     monkeypatch.setattr(Anime365Service, "get_stream_url", fake_stream_url)
     monkeypatch.setattr(Anime365Service, "sync_lists", fake_sync)
@@ -183,7 +191,7 @@ def test_stream_url_sync_flags_and_notes_stdin(
     assert json.loads(s_apply.stdout)["dry_run"] is False
     assert sync_calls[-1]["dry_run"] is False
 
-    # update --notes-file - reads stdin cleanly
+    # update --notes-file - reads stdin cleanly and defaults to --sequential
     upd = runner.invoke(
         cli_mod.app,
         ["update", "--a365", "571", "--notes-file", "-", "--dry-run"],
@@ -191,6 +199,29 @@ def test_stream_url_sync_flags_and_notes_stdin(
     )
     assert upd.exit_code == 0
     assert captured_notes[-1] == "Great arc!\n"
+    assert captured_seq[-1] is True
+
+    # update --no-sequential passes sequential_progress=False; --text renders steps=9->10
+    upd_text = runner.invoke(
+        cli_mod.app,
+        ["update", "--al", "21", "--progress", "10", "--text"],
+    )
+    assert upd_text.exit_code == 0
+    assert "steps=9->10" in upd_text.stdout
+    assert captured_seq[-1] is True
+
+    upd_noseq = runner.invoke(
+        cli_mod.app,
+        ["update", "--al", "21", "--progress", "10", "--no-sequential", "--text"],
+    )
+    assert upd_noseq.exit_code == 0
+    assert "steps=" not in upd_noseq.stdout
+    assert captured_seq[-1] is False
+
+    # sync --no-sequential forwards sequential_progress=False
+    s_noseq = runner.invoke(cli_mod.app, ["sync", "--no-sequential"])
+    assert s_noseq.exit_code == 0
+    assert sync_calls[-1]["sequential_progress"] is False
 
 
 @pytest.mark.asyncio

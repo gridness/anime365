@@ -904,6 +904,7 @@ class Anime365Service:
         delete: bool = False,
         target: Literal["both", "anilist", "anime365"] = "both",
         dry_run: bool = False,
+        sequential_progress: bool = True,
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
         return await self.app.sync_engine.atomic_update(
@@ -921,6 +922,7 @@ class Anime365Service:
             delete=delete,
             target=target,
             dry_run=dry_run,
+            sequential_progress=sequential_progress,
         )
 
     async def batch_update_watch_progress(
@@ -937,6 +939,7 @@ class Anime365Service:
         delete: bool = False,
         target: Literal["both", "anilist", "anime365"] = "both",
         dry_run: bool = False,
+        sequential_progress: bool = True,
         concurrency: int = 3,
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
@@ -952,6 +955,7 @@ class Anime365Service:
             delete=delete,
             target=target,
             dry_run=dry_run,
+            sequential_progress=sequential_progress,
             concurrency=concurrency,
         )
 
@@ -1034,6 +1038,7 @@ class Anime365Service:
         prune: bool = False,
         include_actions: Literal["none", "compact", "full"] = "compact",
         refresh_index: bool = False,
+        sequential_progress: bool = True,
     ) -> dict[str, Any]:
         await self.app.ensure_ready()
         catalog_refresh: dict[str, Any] | None = None
@@ -1044,6 +1049,7 @@ class Anime365Service:
             conflict_policy=conflict_policy,
             direction=direction,
             prune=prune,
+            sequential_progress=sequential_progress,
         )
         out = format_sync_result(res, include_actions=include_actions)
         if catalog_refresh is not None:

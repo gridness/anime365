@@ -686,6 +686,9 @@ def render_update_text(data: dict[str, Any]) -> str:
             parts.append(f"status={st_val}")
         if prog_val is not None:
             parts.append(f"progress={prog_val}")
+        steps = data.get("anilist_progress_steps")
+        if isinstance(steps, list) and len(steps) > 1:
+            parts.append("steps=" + "->".join(str(x) for x in steps))
     errs = data.get("errors")
     if isinstance(errs, dict) and errs:
         parts.append("errors=" + ",".join(f"{k}:{v}" for k, v in errs.items()))

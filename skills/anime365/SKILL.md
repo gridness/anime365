@@ -38,9 +38,9 @@ Headless, AI-first CLI combining AniList (metadata, watchlists, relations, sched
 | Instant offline FTS5 quote search (~70 ms) | `anime365 subs quotes '"phrase"' [--a365 ID] [--completed] [--text]` |
 | Backlog difficulty / Anki `i+1` ranking | `anime365 subs difficulty --rank-list PLANNING --lang subJa [--text]` |
 | Watchlist inspect / full list / diff summary | `anime365 lists --source merged --summary [--text]` (or `--source anilist --all [--text]` / `--diff --diff-kind ...`) |
-| 3-way merge sync or one-way prune (preview first!) | `anime365 sync --dry-run [--text]` → `--apply` (`--direction anilist_to_a365 --prune` to delete orphans) |
+| 3-way merge sync or one-way prune (preview first!) | `anime365 sync --dry-run [--no-sequential] [--text]` → `--apply` (`--direction anilist_to_a365 --prune` to delete orphans) |
 | Sync daemon status + recent log / sync audit events | `anime365 launchd status`, `anime365 status --audit --text` |
-| Update or delete one or many shows in one call | `anime365 update --a365\|--al ID[,ID2,...] --status ... [--target anilist\|anime365\|both] [--delete] [--dry-run] [--text]` |
+| Update or delete one or many shows in one call (steps AniList progress jumps `x..y` by default) | `anime365 update --a365\|--al ID[,ID2,...] --status ... [--progress N] [--no-sequential] [--target anilist\|anime365\|both] [--delete] [--dry-run] [--text]` |
 | Watchable backlog / ongoing radar / missing sequels | `anime365 plan watchable \| radar \| audit [--text]` |
 | Studio/BD prefs (`set` replaces scope row; `SCOPE`: `global\|a365:<id>\|al:<id>`) | `anime365 prefs list [--a365 ID\|--al ID\|--scope S] [--text]`, `anime365 prefs set SCOPE [--ep SPEC] [--type T] [--author A] [--quality bd\|tv\|dvd] [--min-height H] [--text]`, `anime365 prefs get\|delete SCOPE [--ep SPEC] [--text]` |
 | Anki sentence mining / catalog index refresh | `anime365 anki mine --tid ID [--line N\|--at MM:SS] [--dry-run]`, `anime365 index refresh` |

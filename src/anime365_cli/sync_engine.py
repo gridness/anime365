@@ -68,6 +68,93 @@ def _status_equivalent(al_status: str | None, a365_status: PersonalListReadStatu
     return AL_TO_A365_STATUS.get(al_status) == a365_status
 
 
+def _media_total_episodes(al_entry: dict[str, Any] | None) -> int | None:
+    if not al_entry:
+        return None
+    raw = (al_entry.get("media") or {}).get("episodes")
+    return raw if isinstance(raw, int) and raw > 0 else None
+
+
+def plan_anilist_progress_steps(
+    *,
+    prev_progress: int,
+    prev_status: str | None,
+    target_progress: int | None,
+    target_status: str | None,
+    total_episodes: int | None = None,
+) -> list[tuple[int, str | None]]:
+    """Return intermediate (progress, status) steps before the final AniList save.
+
+    When progress jumps by >= 2 episodes (x = prev + 1 .. y = target), AniList only
+    records `watched episode y` for a single mutation outside the active merge window.
+    Sending `x` first (and `y - 1` before completion, or `y` before PAUSED/DROPPED) lets
+    AniList merge into `watched episode x - y` (or `x - (y - 1)` + `completed`) in O(1)
+    mutations regardless of jump size.
+    """
+    if target_progress is None:
+        return []
+
+    effective_prev = (
+        0 if prev_status == "COMPLETED" and target_status == "REPEATING" else max(0, prev_progress)
+    )
+    if target_progress <= effective_prev + 1:
+        return []
+
+    if target_status == "PLANNING":
+        return []
+
+    if prev_status == "COMPLETED" and target_status not in {"CURRENT", "REPEATING"}:
+        return []
+
+    if prev_status in {"PAUSED", "DROPPED"} and target_status in {None, "PAUSED", "DROPPED"}:
+        return []
+
+    if effective_prev == 0 and target_status in {"COMPLETED", "PAUSED", "DROPPED"}:
+        return []
+
+    if target_status == "REPEATING" or (target_status is None and prev_status == "REPEATING"):
+        step_status: str | None = "REPEATING"
+    elif target_status == "CURRENT":
+        step_status = "CURRENT"
+    elif target_status in {"COMPLETED", "PAUSED", "DROPPED"}:
+        step_status = "REPEATING" if prev_status == "REPEATING" else "CURRENT"
+    elif prev_status in {None, "PLANNING"}:
+        step_status = "CURRENT"
+    else:
+        step_status = None
+
+    start_ep = effective_prev + 1
+    will_complete = target_status == "COMPLETED" or (
+        total_episodes is not None and total_episodes > 0 and target_progress >= total_episodes
+    )
+
+    if will_complete:
+        last_watched = target_progress - 1
+        if total_episodes is not None and total_episodes > 0:
+            last_watched = min(last_watched, total_episodes - 1)
+        if last_watched < start_ep:
+            return []
+        if last_watched == start_ep:
+            return [(start_ep, step_status)]
+        return [(start_ep, step_status), (last_watched, step_status)]
+
+    if target_status in {"PAUSED", "DROPPED"}:
+        return [(start_ep, step_status), (target_progress, step_status)]
+
+    return [(start_ep, step_status)]
+
+
+def _planned_progress_sequence(
+    intermediate_steps: list[tuple[int, str | None]], target_progress: int | None
+) -> list[int]:
+    if not intermediate_steps or target_progress is None:
+        return []
+    seq = [ep for ep, _ in intermediate_steps]
+    if seq[-1] != target_progress:
+        seq.append(target_progress)
+    return seq
+
+
 class SyncEngine:
     """3-way merge sync between Anime365 Personal List and AniList."""
 
@@ -77,11 +164,69 @@ class SyncEngine:
         a365: Anime365Client,
         anilist: AniListClient,
         resolver: IdResolver,
+        *,
+        progress_step_delay: float = 0.5,
     ) -> None:
         self.store = store
         self.a365 = a365
         self.anilist = anilist
         self.resolver = resolver
+        self.progress_step_delay = max(0.0, progress_step_delay)
+
+    async def _save_anilist_sequential(
+        self,
+        media_id: int,
+        *,
+        status: str | None = None,
+        progress: int | None = None,
+        score_raw: int | None = None,
+        repeat: int | None = None,
+        priority: int | None = None,
+        private: bool | None = None,
+        notes: str | None = None,
+        custom_lists: list[str] | None = None,
+        started_at: dict[str, int] | None = None,
+        completed_at: dict[str, int] | None = None,
+        prev_progress: int = 0,
+        prev_status: str | None = None,
+        total_episodes: int | None = None,
+        sequential: bool = True,
+    ) -> tuple[dict[str, Any], list[int]]:
+        """Save an AniList entry, stepping progress jumps so feed renders `watched x - y`."""
+        intermediate = (
+            plan_anilist_progress_steps(
+                prev_progress=prev_progress,
+                prev_status=prev_status,
+                target_progress=progress,
+                target_status=status,
+                total_episodes=total_episodes,
+            )
+            if (sequential and private is not True)
+            else []
+        )
+        for step_ep, step_status in intermediate:
+            await self.anilist.save_list_entry(
+                media_id,
+                status=step_status,
+                progress=step_ep,
+            )
+            if self.progress_step_delay > 0:
+                await asyncio.sleep(self.progress_step_delay)
+
+        saved = await self.anilist.save_list_entry(
+            media_id,
+            status=status,
+            progress=progress,
+            score_raw=score_raw,
+            repeat=repeat,
+            priority=priority,
+            private=private,
+            notes=notes,
+            custom_lists=custom_lists,
+            started_at=started_at,
+            completed_at=completed_at,
+        )
+        return saved, _planned_progress_sequence(intermediate, progress)
 
     async def sync(
         self,
@@ -90,6 +235,7 @@ class SyncEngine:
         conflict_policy: ConflictPolicy = "higher_progress",
         direction: Literal["both", "anilist_to_a365", "a365_to_anilist"] = "both",
         prune: bool = False,
+        sequential_progress: bool = True,
     ) -> dict[str, Any]:
         """Run bidirectional 3-way merge sync across both personal lists."""
         if prune and direction == "both":
@@ -207,6 +353,7 @@ class SyncEngine:
                 conflict_policy=conflict_policy,
                 direction=direction,
                 prune=prune,
+                sequential_progress=sequential_progress,
             )
             kind = outcome["kind"]
             if kind == "noop":
@@ -279,6 +426,7 @@ class SyncEngine:
         conflict_policy: ConflictPolicy,
         direction: Literal["both", "anilist_to_a365", "a365_to_anilist"],
         prune: bool = False,
+        sequential_progress: bool = True,
     ) -> dict[str, Any]:
         # Case 1: Only on AniList -> create on Anime365 (or prune from AniList in a365->al prune).
         if al_entry is not None and a365_entry is None:
@@ -410,23 +558,42 @@ class SyncEngine:
             target_status = A365_TO_AL_STATUS.get(a365_entry.status, "PLANNING")
             target_progress = int(a365_entry.episodes)
             target_score_raw = a365_score_to_al_raw(a365_entry.score)
+            planned_steps = (
+                _planned_progress_sequence(
+                    plan_anilist_progress_steps(
+                        prev_progress=0,
+                        prev_status=None,
+                        target_progress=target_progress,
+                        target_status=target_status,
+                    ),
+                    target_progress,
+                )
+                if sequential_progress
+                else []
+            )
+            payload: dict[str, Any] = {
+                "status": target_status,
+                "progress": target_progress,
+                "score_raw": target_score_raw,
+            }
+            if planned_steps:
+                payload["progress_steps"] = planned_steps
             action = {
                 "kind": "create_on_anilist",
                 "anilist_id": anilist_id,
                 "series_id": series_id,
                 "title": title,
-                "payload": {
-                    "status": target_status,
-                    "progress": target_progress,
-                    "score_raw": target_score_raw,
-                },
+                "payload": payload,
             }
             if not dry_run:
-                saved = await self.anilist.save_list_entry(
+                saved, _ = await self._save_anilist_sequential(
                     anilist_id,
                     status=target_status,
                     progress=target_progress,
                     score_raw=target_score_raw,
+                    prev_progress=0,
+                    prev_status=None,
+                    sequential=sequential_progress,
                 )
                 await self._save_baseline(anilist_id, series_id, saved, a365_entry)
                 await self.store.record_sync_audit(
@@ -484,7 +651,14 @@ class SyncEngine:
             if direction == "anilist_to_a365":
                 return {"kind": "noop", "anilist_id": anilist_id, "series_id": series_id}
             return await self._push_a365_to_al(
-                run_id, anilist_id, series_id, title, al_entry, a365_entry, dry_run
+                run_id,
+                anilist_id,
+                series_id,
+                title,
+                al_entry,
+                a365_entry,
+                dry_run,
+                sequential_progress=sequential_progress,
             )
 
         # Both changed (or initial sync with divergence) -> apply conflict policy.
@@ -494,7 +668,14 @@ class SyncEngine:
             )
         if conflict_policy == "anime365_wins" or direction == "a365_to_anilist":
             return await self._push_a365_to_al(
-                run_id, anilist_id, series_id, title, al_entry, a365_entry, dry_run
+                run_id,
+                anilist_id,
+                series_id,
+                title,
+                al_entry,
+                a365_entry,
+                dry_run,
+                sequential_progress=sequential_progress,
             )
         if conflict_policy == "manual":
             detail = {
@@ -572,6 +753,21 @@ class SyncEngine:
             or merged_a365_score != a365_score
         )
 
+        total_episodes = _media_total_episodes(al_entry)
+        planned_steps = (
+            _planned_progress_sequence(
+                plan_anilist_progress_steps(
+                    prev_progress=al_prog,
+                    prev_status=al_status,
+                    target_progress=merged_prog,
+                    target_status=merged_al_status,
+                    total_episodes=total_episodes,
+                ),
+                merged_prog,
+            )
+            if (need_al and sequential_progress)
+            else []
+        )
         merged_payload: dict[str, Any] = {
             "al_status": merged_al_status,
             "a365_status": merged_a365_status,
@@ -579,6 +775,8 @@ class SyncEngine:
             "al_score_raw": merged_al_score,
             "a365_score": merged_a365_score,
         }
+        if planned_steps:
+            merged_payload["progress_steps"] = planned_steps
         action = {
             "kind": "merge_both",
             "anilist_id": anilist_id,
@@ -594,11 +792,15 @@ class SyncEngine:
             a365_target_status = merged_a365_status
             a365_target_prog = merged_prog
             if need_al:
-                new_al = await self.anilist.save_list_entry(
+                new_al, _ = await self._save_anilist_sequential(
                     anilist_id,
                     status=merged_al_status,
                     progress=merged_prog,
                     score_raw=merged_al_score,
+                    prev_progress=al_prog,
+                    prev_status=al_status,
+                    total_episodes=total_episodes,
+                    sequential=sequential_progress,
                 )
                 norm_al_status = str(new_al.get("status") or merged_al_status)
                 norm_al_prog = (
@@ -666,9 +868,13 @@ class SyncEngine:
         al_entry: dict[str, Any],
         a365_entry: AnimeListEntry,
         dry_run: bool,
+        *,
+        sequential_progress: bool = True,
     ) -> dict[str, Any]:
         al_status_now = str(al_entry.get("status") or "PLANNING")
+        al_prog_now = int(al_entry.get("progress") or 0)
         al_score_now = int(round(float(al_entry.get("score") or 0)))
+        total_episodes = _media_total_episodes(al_entry)
         target_status = (
             "REPEATING"
             if al_status_now == "REPEATING" and a365_entry.status == "watching"
@@ -676,23 +882,44 @@ class SyncEngine:
         )
         target_progress = int(a365_entry.episodes)
         target_score_raw = a365_score_to_al_raw(a365_entry.score, existing_al_raw=al_score_now)
+        planned_steps = (
+            _planned_progress_sequence(
+                plan_anilist_progress_steps(
+                    prev_progress=al_prog_now,
+                    prev_status=al_status_now,
+                    target_progress=target_progress,
+                    target_status=target_status,
+                    total_episodes=total_episodes,
+                ),
+                target_progress,
+            )
+            if sequential_progress
+            else []
+        )
+        payload: dict[str, Any] = {
+            "status": target_status,
+            "progress": target_progress,
+            "score_raw": target_score_raw,
+        }
+        if planned_steps:
+            payload["progress_steps"] = planned_steps
         action = {
             "kind": "update_anilist",
             "anilist_id": anilist_id,
             "series_id": series_id,
             "title": title,
-            "payload": {
-                "status": target_status,
-                "progress": target_progress,
-                "score_raw": target_score_raw,
-            },
+            "payload": payload,
         }
         if not dry_run:
-            saved = await self.anilist.save_list_entry(
+            saved, _ = await self._save_anilist_sequential(
                 anilist_id,
                 status=target_status,
                 progress=target_progress,
                 score_raw=target_score_raw,
+                prev_progress=al_prog_now,
+                prev_status=al_status_now,
+                total_episodes=total_episodes,
+                sequential=sequential_progress,
             )
             await self._save_baseline(anilist_id, series_id, saved, a365_entry)
             await self.store.record_sync_audit(
@@ -737,6 +964,7 @@ class SyncEngine:
         delete: bool = False,
         target: Literal["both", "anilist", "anime365"] = "both",
         dry_run: bool = False,
+        sequential_progress: bool = True,
     ) -> dict[str, Any]:
         """Atomically update or delete a show across both AniList and Anime365."""
         resolved = await self.resolver.resolve(
@@ -808,6 +1036,11 @@ class SyncEngine:
                             "repeat": repeat,
                             "priority": priority,
                             "custom_lists": custom_lists,
+                            **(
+                                {"sequential_progress": sequential_progress}
+                                if not delete and progress is not None
+                                else {}
+                            ),
                         }
                         if do_al and resolved.anilist_id is not None
                         else None
@@ -865,10 +1098,27 @@ class SyncEngine:
 
         saved_al: dict[str, Any] | None = None
         saved_a365: AnimeListEntry | None = None
+        al_progress_steps: list[int] = []
 
         if do_al and resolved.anilist_id is not None:
             try:
-                saved_al = await self.anilist.save_list_entry(
+                prev_progress = 0
+                prev_status: str | None = None
+                total_episodes: int | None = None
+                if (
+                    sequential_progress
+                    and progress is not None
+                    and progress >= 2
+                    and norm_al_status != "PLANNING"
+                ):
+                    existing_al = await self.anilist.get_list_entry_for_media(resolved.anilist_id)
+                    if existing_al is not None:
+                        prev_progress = int(existing_al.get("progress") or 0)
+                        prev_status = (
+                            str(existing_al["status"]) if existing_al.get("status") else None
+                        )
+                        total_episodes = _media_total_episodes(existing_al)
+                saved_al, al_progress_steps = await self._save_anilist_sequential(
                     resolved.anilist_id,
                     status=norm_al_status,
                     progress=progress,
@@ -877,6 +1127,10 @@ class SyncEngine:
                     priority=priority,
                     notes=notes,
                     custom_lists=custom_lists,
+                    prev_progress=prev_progress,
+                    prev_status=prev_status,
+                    total_episodes=total_episodes,
+                    sequential=sequential_progress,
                 )
                 al_result = saved_al
             except Exception as exc:
@@ -900,12 +1154,15 @@ class SyncEngine:
         if saved_al and saved_a365 and resolved.anilist_id and resolved.series_id:
             await self._save_baseline(resolved.anilist_id, resolved.series_id, saved_al, saved_a365)
 
-        return {
+        out: dict[str, Any] = {
             "resolved": resolved.to_dict(),
             "anilist": al_result,
             "anime365": a365_result,
             "errors": errors,
         }
+        if al_progress_steps:
+            out["anilist_progress_steps"] = al_progress_steps
+        return out
 
     async def batch_atomic_update(
         self,
@@ -921,6 +1178,7 @@ class SyncEngine:
         delete: bool = False,
         target: Literal["both", "anilist", "anime365"] = "both",
         dry_run: bool = False,
+        sequential_progress: bool = True,
         concurrency: int = 3,
     ) -> dict[str, Any]:
         """Execute atomic_update across many IDs concurrently inside one shared session."""
@@ -944,6 +1202,7 @@ class SyncEngine:
                         delete=delete,
                         target=target,
                         dry_run=dry_run,
+                        sequential_progress=sequential_progress,
                     )
                     item_errs = res.get("errors") or {}
                     results[idx] = {"ok": not bool(item_errs), "input": item, **res}
@@ -976,15 +1235,19 @@ def _compact_action_line(action: dict[str, Any]) -> str:
         return f"{kind} {id_tag} {title} ({p.get('status')} {ep}ep)"
     if kind == "merge_both":
         m = action.get("merged") or {}
+        steps = m.get("progress_steps")
+        steps_s = f" (steps {'->'.join(str(x) for x in steps)})" if steps else ""
         return (
             f"{kind} [al:{aid}/s:{sid}] {title} -> "
             f"{m.get('al_status')}/{m.get('a365_status')} "
-            f"{m.get('progress')}ep ★{m.get('a365_score')}"
+            f"{m.get('progress')}ep ★{m.get('a365_score')}{steps_s}"
         )
     p = action.get("payload") or {}
     ep = p.get("episodes") if "episodes" in p else p.get("progress")
     sc = p.get("score") if "score" in p else p.get("score_raw")
-    return f"{kind} [al:{aid}/s:{sid}] {title} -> {p.get('status')} {ep}ep ★{sc}"
+    steps = p.get("progress_steps")
+    steps_s = f" (steps {'->'.join(str(x) for x in steps)})" if steps else ""
+    return f"{kind} [al:{aid}/s:{sid}] {title} -> {p.get('status')} {ep}ep ★{sc}{steps_s}"
 
 
 def _compact_conflict_line(conflict: dict[str, Any]) -> str:
